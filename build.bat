@@ -37,10 +37,10 @@ cmake --build build 2>&1
 if %errorlevel% equ 0 (
     echo.
     echo === Build Successful! ===
-    echo Output: build\bin\CollectiblesESP_Kiero.asi
+    echo Output: build\bin\Maxxigma.asi
     
-    if exist "build\bin\CollectiblesESP_Kiero.asi" (
-        for %%F in ("build\bin\CollectiblesESP_Kiero.asi") do echo File size: %%~zF bytes
+    if exist "build\bin\Maxxigma.asi" (
+        for %%F in ("build\bin\Maxxigma.asi") do echo File size: %%~zF bytes
     )
 ) else (
     echo.

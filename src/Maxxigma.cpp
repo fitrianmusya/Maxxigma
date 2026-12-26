@@ -564,6 +564,143 @@ void ToggleModMenu() {
 // ============================================================================
 // D3D9 Hooks
 // ============================================================================
+static void ApplyMenuStyle() {
+    ImGui::StyleColorsDark();
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding = 6.0f;
+    style.FrameRounding = 4.0f;
+    style.TabRounding = 4.0f;
+    style.GrabRounding = 4.0f;
+    style.WindowPadding = ImVec2(12.0f, 10.0f);
+    style.ItemSpacing = ImVec2(10.0f, 8.0f);
+}
+
+static void RenderMenu() {
+    bool menuOpen = g_showMenu;
+    ImGui::SetNextWindowSize(ImVec2(480.0f, 340.0f), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Maxxigma ESP Menu", &menuOpen, ImGuiWindowFlags_NoCollapse);
+
+    if (ImGui::BeginTabBar("MaxxigmaTabs", ImGuiTabBarFlags_None)) {
+        if (ImGui::BeginTabItem("ESP")) {
+            ImGui::Checkbox("ESP Enabled", &g_espEnabled);
+            ImGui::SameLine(210.0f);
+            ImGui::Checkbox("Tracer Lines", &g_drawTracers);
+
+            ImGui::Separator();
+
+            if (ImGui::BeginTable("CollectibleGrid", 2, ImGuiTableFlags_None)) {
+                ImGui::TableNextColumn();
+                char hsLabel[48];
+                snprintf(hsLabel, sizeof(hsLabel), "Horseshoes (%d/50)##horseshoes", GetCollectedCount(0));
+                ImGui::Checkbox(hsLabel, &g_horseshoesEnabled);
+
+                ImGui::TableNextColumn();
+                char spLabel[48];
+                snprintf(spLabel, sizeof(spLabel), "Spray Tags (%d/100)##spraytags", GetCollectedCount(1));
+                ImGui::Checkbox(spLabel, &g_sprayTagsEnabled);
+
+                ImGui::TableNextColumn();
+                char oyLabel[48];
+                snprintf(oyLabel, sizeof(oyLabel), "Oysters (%d/50)##oysters", GetCollectedCount(2));
+                ImGui::Checkbox(oyLabel, &g_oystersEnabled);
+
+                ImGui::TableNextColumn();
+                char snLabel[48];
+                snprintf(snLabel, sizeof(snLabel), "Snapshots (%d/50)##snapshots", GetCollectedCount(3));
+                ImGui::Checkbox(snLabel, &g_snapshotsEnabled);
+
+                ImGui::EndTable();
+            }
+
+            ImGui::Spacing();
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderFloat("##EspMaxDist", &g_espMaxDistance, 50.0f, 2000.0f, "Max Distance: %.0f m");
+
+            ImGui::Spacing();
+            if (ImGui::Button("Enable All", ImVec2(120.0f, 0.0f))) {
+                g_espEnabled = true;
+                g_horseshoesEnabled = true;
+                g_sprayTagsEnabled = true;
+                g_oystersEnabled = true;
+                g_snapshotsEnabled = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Disable All", ImVec2(120.0f, 0.0f))) {
+                g_espEnabled = false;
+                g_horseshoesEnabled = false;
+                g_sprayTagsEnabled = false;
+                g_oystersEnabled = false;
+                g_snapshotsEnabled = false;
+            }
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::TextDisabled("NPC");
+            ImGui::Checkbox("NPC ESP", &g_npcEspEnabled);
+            ImGui::SameLine(210.0f);
+            ImGui::Checkbox("NPC Skeleton", &g_npcSkeletonEnabled);
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderFloat("##NpcMaxDist", &g_npcMaxDistance, 10.0f, 300.0f, "NPC Max Distance: %.0f m");
+
+            ImGui::EndTabItem();
+        }
+
+        if (ImGui::BeginTabItem("HACKS")) {
+            if (ImGui::BeginTable("HacksGrid", 2, ImGuiTableFlags_None)) {
+                ImGui::TableNextColumn();
+                ImGui::Checkbox("Wallhack (range)", &g_wallhackEnabled);
+                ImGui::TableNextColumn();
+                ImGui::Checkbox("Bullets through walls", &g_bulletPenetrationEnabled);
+
+                ImGui::TableNextColumn();
+                ImGui::Checkbox("Noclip (player)", &g_noclipEnabled);
+                ImGui::TableNextColumn();
+                ImGui::Checkbox("Vehicle Noclip (F7)", &g_vehicleNoclipEnabled);
+
+                ImGui::TableNextColumn();
+                ImGui::Checkbox("Vehicle Height Lock (F8)", &g_vehicleHeightLock);
+                ImGui::EndTable();
+            }
+
+            ImGui::EndTabItem();
+        }
+
+        if (ImGui::BeginTabItem("CHEATS")) {
+            ImGui::TextDisabled("Ketik kode cheat langsung di dalam game:");
+            ImGui::Separator();
+            if (ImGui::BeginTable("CheatList", 2, ImGuiTableFlags_None)) {
+                ImGui::TableNextColumn();
+                ImGui::BulletText("DRAW - Toggle ESP");
+                ImGui::BulletText("ESPALL - Enable all");
+                ImGui::BulletText("ESPOFF - Disable all");
+                ImGui::BulletText("ESPNPC - NPC ESP");
+                ImGui::BulletText("ESPSKEL - NPC Skeleton");
+
+                ImGui::TableNextColumn();
+                ImGui::BulletText("ESPHORSE - Horseshoes");
+                ImGui::BulletText("ESPSPRAY - Spray Tags");
+                ImGui::BulletText("ESPOYSTER - Oysters");
+                ImGui::BulletText("ESPSNAP - Snapshots");
+                ImGui::EndTable();
+            }
+            ImGui::Separator();
+            ImGui::TextDisabled("Hotkeys: Insert / Ctrl+Shift+B (Menu) | Esc (Close)");
+            ImGui::TextDisabled("F7 (Vehicle Noclip) | F8 (Vehicle Height Lock)");
+
+            ImGui::EndTabItem();
+        }
+
+        ImGui::EndTabBar();
+    }
+
+    ImGui::End();
+
+    // Properly unfreeze game if user clicked the ImGui 'X' close button
+    if (!menuOpen && g_showMenu) {
+        SetMenuOpen(false);
+    }
+}
+
 HRESULT __stdcall hkReset(LPDIRECT3DDEVICE9 pDevice, D3DPRESENT_PARAMETERS* pPresentationParameters) {
     ReleaseD3DResources();
     if (g_imguiInitialized) {
@@ -600,7 +737,7 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
         io.MouseDrawCursor = false;
-        ImGui::StyleColorsDark();
+        ApplyMenuStyle();
         ImGui_ImplWin32_Init(g_hWnd);
         ImGui_ImplDX9_Init(pDevice);
         g_imguiInitialized = true;
@@ -728,64 +865,7 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         if (g_showMenu) {
             bg->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(g_screenWidth, g_screenHeight), IM_COL32(0, 0, 0, 120));
 
-            bool menuOpen = g_showMenu;
-            ImGui::Begin("Maxxigma ESP Menu", &menuOpen, ImGuiWindowFlags_AlwaysAutoResize);
-
-            if (ImGui::CollapsingHeader("ESP", ImGuiTreeNodeFlags_DefaultOpen)) {
-                ImGui::Checkbox("ESP Enabled", &g_espEnabled);
-                ImGui::Checkbox("Horseshoes", &g_horseshoesEnabled);
-                ImGui::Checkbox("Spray Tags", &g_sprayTagsEnabled);
-                ImGui::Checkbox("Oysters", &g_oystersEnabled);
-                ImGui::Checkbox("Snapshots", &g_snapshotsEnabled);
-                ImGui::Checkbox("Draw Tracer Lines", &g_drawTracers);
-                ImGui::SliderFloat("Max Distance (m)", &g_espMaxDistance, 50.0f, 2000.0f, "%.0f");
-                if (ImGui::Button("Enable All")) {
-                    g_espEnabled = true;
-                    g_horseshoesEnabled = true;
-                    g_sprayTagsEnabled = true;
-                    g_oystersEnabled = true;
-                    g_snapshotsEnabled = true;
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Disable All")) {
-                    g_espEnabled = false;
-                    g_horseshoesEnabled = false;
-                    g_sprayTagsEnabled = false;
-                    g_oystersEnabled = false;
-                    g_snapshotsEnabled = false;
-                }
-            }
-
-            if (ImGui::CollapsingHeader("NPC")) {
-                ImGui::Checkbox("NPC ESP", &g_npcEspEnabled);
-                ImGui::Checkbox("NPC Skeleton", &g_npcSkeletonEnabled);
-                ImGui::SliderFloat("NPC Max Distance (m)", &g_npcMaxDistance, 10.0f, 300.0f, "%.0f");
-            }
-
-            if (ImGui::CollapsingHeader("Cheats")) {
-                ImGui::Text("Type cheat codes in-game:");
-                ImGui::BulletText("DRAW, ESPHORSE, ESPSPRAY");
-                ImGui::BulletText("ESPOYSTER, ESPSNAP, ESPALL, ESPOFF");
-                ImGui::BulletText("ESPNPC, ESPSKEL");
-                ImGui::Separator();
-                ImGui::Text("Hotkeys: Insert / Ctrl+Shift+B (Menu)");
-                ImGui::Text("F7 (Vehicle Noclip) | F8 (Height Lock)");
-            }
-
-            if (ImGui::CollapsingHeader("Hacks")) {
-                ImGui::Checkbox("Wallhack (extended range)", &g_wallhackEnabled);
-                ImGui::Checkbox("Noclip (walk through walls)", &g_noclipEnabled);
-                ImGui::Checkbox("Bullets through walls", &g_bulletPenetrationEnabled);
-                ImGui::Checkbox("Vehicle Noclip (F7)", &g_vehicleNoclipEnabled);
-                ImGui::Checkbox("Vehicle Height Lock (F8)", &g_vehicleHeightLock);
-            }
-
-            ImGui::End();
-
-            // Properly unfreeze game if user clicked the ImGui 'X' close button
-            if (!menuOpen && g_showMenu) {
-                SetMenuOpen(false);
-            }
+            RenderMenu();
         }
 
         ImGui::EndFrame();
