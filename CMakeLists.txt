@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(CollectiblesESP)
+project(Maxxigma)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,31 +19,31 @@ set(IMGUI_SOURCES
     ${IMGUI_DIR}/backends/imgui_impl_win32.cpp
 )
 
-add_library(CollectiblesESP_Kiero SHARED
-    src/CollectiblesESP_Kiero.cpp
+add_library(Maxxigma SHARED
+    src/Maxxigma.cpp
     src/kiero.cpp
     ${IMGUI_SOURCES}
     ${PLUGIN_SDK_DIR}/safetyhook/safetyhook.cpp
     ${PLUGIN_SDK_DIR}/safetyhook/Zydis.c
 )
-target_include_directories(CollectiblesESP_Kiero PRIVATE
+target_include_directories(Maxxigma PRIVATE
     ${IMGUI_DIR}
     ${IMGUI_DIR}/backends
     ${PLUGIN_SDK_DIR}/safetyhook
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
-set_target_properties(CollectiblesESP_Kiero PROPERTIES
-    OUTPUT_NAME "CollectiblesESP_Kiero"
+set_target_properties(Maxxigma PROPERTIES
+    OUTPUT_NAME "Maxxigma"
     SUFFIX ".asi"
     PREFIX ""
 )
-target_compile_definitions(CollectiblesESP_Kiero PRIVATE NOMINMAX)
-target_link_libraries(CollectiblesESP_Kiero PRIVATE
+target_compile_definitions(Maxxigma PRIVATE NOMINMAX)
+target_link_libraries(Maxxigma PRIVATE
     d3d9
     d3dx9
     dwmapi
     ntdll
     shell32
 )
-target_link_options(CollectiblesESP_Kiero PRIVATE -static)
+target_link_options(Maxxigma PRIVATE -static)
 
