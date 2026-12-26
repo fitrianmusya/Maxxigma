@@ -22,7 +22,8 @@ int GetCollectedCount(int type);
 static LPDIRECT3DDEVICE9 g_pd3dDevice = NULL;
 static ID3DXFont* g_pFont = NULL;
 static ID3DXLine* g_pLine = NULL;
-static bool showMenu = true;
+static bool showMenu = false;
+#define TIME_SCALE_ADDR 0xB7CB64
 static float g_screenWidth = 640.0f;
 static float g_screenHeight = 480.0f;
 static HWND g_hWnd = NULL;
@@ -37,6 +38,7 @@ static bool sprayTagsEnabled = false;
 static bool oystersEnabled = false;
 static bool snapshotsEnabled = false;
 static HHOOK keyboardHook = NULL;
+static float g_savedTimeScale = 1.0f;
 
 // Log function
 void LogMessage(const char* msg) {
@@ -367,11 +369,41 @@ void CheckCheats() {
     }
 }
 
+// Toggle mod menu and freeze/unfreeze game
+void ToggleModMenu() {
+    showMenu = !showMenu;
+    if (showMenu) {
+        g_savedTimeScale = *(float*)TIME_SCALE_ADDR;
+        if (g_savedTimeScale == 0.0f) g_savedTimeScale = 1.0f;
+        *(float*)TIME_SCALE_ADDR = 0.0f;
+        if (imguiInitialized) {
+            ImGuiIO& io = ImGui::GetIO();
+            io.MouseDrawCursor = true;
+        }
+        LogMessage("Mod menu opened (game frozen)");
+    } else {
+        *(float*)TIME_SCALE_ADDR = g_savedTimeScale;
+        if (imguiInitialized) {
+            ImGuiIO& io = ImGui::GetIO();
+            io.MouseDrawCursor = false;
+        }
+        LogMessage("Mod menu closed (game resumed)");
+    }
+}
+
 // Keyboard hook
 LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION && wParam == WM_KEYDOWN) {
         KBDLLHOOKSTRUCT* kbd = (KBDLLHOOKSTRUCT*)lParam;
-        
+
+        // Hotkey: CTRL + SHIFT + B toggles mod menu
+        if (kbd->vkCode == 'B' &&
+            (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+            (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+            ToggleModMenu();
+            return 1; // swallow key
+        }
+
         BYTE keyState[256] = {0};
         GetKeyboardState(keyState);
         
@@ -401,7 +433,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (imguiInitialized && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam))
         return TRUE;
     if (msg == WM_KEYDOWN && wParam == VK_INSERT) {
-        showMenu = !showMenu;
+        ToggleModMenu();
         return 0;
     }
     return CallWindowProc(oWndProc, hwnd, msg, wParam, lParam);
