@@ -23,6 +23,22 @@ static safetyhook::InlineHook oSetCursorPosHook;
 typedef BOOL (WINAPI* ClipCursor_t)(const RECT*);
 static ClipCursor_t oClipCursor = NULL;
 static safetyhook::InlineHook oClipCursorHook;
+
+typedef bool (__cdecl* ProcessLineOfSight_t)(const void*, const void*, void*, void*&, bool, bool, bool, bool, bool, bool, bool, bool);
+static ProcessLineOfSight_t oProcessLineOfSight = NULL;
+static safetyhook::InlineHook oProcessLineOfSightHook;
+
+typedef HRESULT(APIENTRY* SetRenderState_t)(IDirect3DDevice9*, D3DRENDERSTATETYPE, DWORD);
+static SetRenderState_t oSetRenderState = NULL;
+static bool s_renderStateHooked = false;
+
+typedef HRESULT(APIENTRY* DrawIndexedPrimitive_t)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
+static DrawIndexedPrimitive_t oDrawIndexedPrimitive = NULL;
+typedef HRESULT(APIENTRY* DrawPrimitive_t)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
+static DrawPrimitive_t oDrawPrimitive = NULL;
+HRESULT APIENTRY hkSetRenderState(IDirect3DDevice9*, D3DRENDERSTATETYPE, DWORD);
+HRESULT APIENTRY hkDrawIndexedPrimitive(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
+HRESULT APIENTRY hkDrawPrimitive(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
 bool IsCollectibleCollected(int type, int index);
 int GetCollectedCount(int type);
 
@@ -49,6 +65,9 @@ static bool horseshoesEnabled = false;
 static bool sprayTagsEnabled = false;
 static bool oystersEnabled = false;
 static bool snapshotsEnabled = false;
+static bool wallhackEnabled = false;
+static bool noclipEnabled = false;
+static bool bulletPenetrationEnabled = false;
 static HHOOK keyboardHook = NULL;
 static float g_savedTimeScale = 1.0f;
 static bool g_menuFrozen = false;
@@ -189,8 +208,9 @@ void RenderESP() {
         // Calculate distance
         float dist = Distance3D(playerX, playerY, playerZ, col.x, col.y, col.z);
         
-        // Only show nearby (within 100 units)
-        if (dist > 500.0f) continue;
+        // Only show nearby (within 100 units), unless wallhack extends range
+        float maxDist = wallhackEnabled ? 2000.0f : 500.0f;
+        if (dist > maxDist) continue;
         
         // Convert to screen space
         float screenX, screenY;
@@ -236,6 +256,34 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
 
         D3DXCreateLine(pDevice, &g_pLine);
         D3DXCreateSprite(pDevice, &g_pSprite);
+
+        // D3D vtable hooks disabled for stability
+        LogMessage("D3D vtable hooks skipped (stability)");
+        if (false) {
+            void** vtbl = *reinterpret_cast<void***>(pDevice);
+            if (vtbl) {
+                DWORD oldProtect = 0;
+                VirtualProtect(&vtbl[54], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect);
+                oSetRenderState = reinterpret_cast<SetRenderState_t>(vtbl[54]);
+                vtbl[54] = reinterpret_cast<void*>(hkSetRenderState);
+                VirtualProtect(&vtbl[54], sizeof(void*), oldProtect, &oldProtect);
+                s_renderStateHooked = true;
+                LogMessage("SetRenderState vtable hooked (wallhack)");
+            }
+
+            // Hook DrawIndexedPrimitive (79) and DrawPrimitive (78)
+            DWORD oldP = 0;
+            VirtualProtect(&vtbl[79], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldP);
+            oDrawIndexedPrimitive = reinterpret_cast<DrawIndexedPrimitive_t>(vtbl[79]);
+            vtbl[79] = reinterpret_cast<void*>(hkDrawIndexedPrimitive);
+            VirtualProtect(&vtbl[79], sizeof(void*), oldP, &oldP);
+
+            VirtualProtect(&vtbl[78], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldP);
+            oDrawPrimitive = reinterpret_cast<DrawPrimitive_t>(vtbl[78]);
+            vtbl[78] = reinterpret_cast<void*>(hkDrawPrimitive);
+            VirtualProtect(&vtbl[78], sizeof(void*), oldP, &oldP);
+            LogMessage("DIP/DP vtable hooked (wallhack)");
+        }
 
         LogMessage("D3D9 resources initialized");
     }
@@ -312,6 +360,23 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         }
     }
 
+    // Apply noclip collision toggle
+    {
+        DWORD player = *(DWORD*)0xB6F5F0;
+        if (player) {
+            BYTE* movFlags = (BYTE*)(player + 0x40);
+            BYTE* entFlags = (BYTE*)(player + 0x1C);
+            if (noclipEnabled) {
+                movFlags[0] &= (BYTE)~0x08; // collidable off
+                movFlags[0] |= 0x04;        // disable collision force
+                entFlags[0] &= (BYTE)~0x02; // collision detection off
+            } else {
+                movFlags[0] |= 0x08;
+                entFlags[0] |= 0x02;
+            }
+        }
+    }
+
     if (g_pFont && g_pLine) {
         RenderESP();
     }
@@ -327,6 +392,9 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         ImGui::Checkbox("Oysters", &oystersEnabled);
         ImGui::Checkbox("Snapshots", &snapshotsEnabled);
         ImGui::Separator();
+        ImGui::Checkbox("Wallhack (extended range)", &wallhackEnabled);
+        ImGui::Checkbox("Noclip (walk through walls)", &noclipEnabled);
+        ImGui::Checkbox("Bullets through walls", &bulletPenetrationEnabled);
         if (ImGui::Button("Enable All")) {
             espEnabled = true;
             horseshoesEnabled = true;
@@ -482,6 +550,62 @@ BOOL WINAPI hkClipCursor(const RECT* lpRect) {
     return FALSE;
 }
 
+// Hooked SetRenderState: disable z-buffer (wallhack) when enabled
+HRESULT APIENTRY hkSetRenderState(IDirect3DDevice9* dev, D3DRENDERSTATETYPE state, DWORD value) {
+    if (wallhackEnabled && state == D3DRS_ZENABLE) {
+        value = D3DZB_FALSE;
+    }
+    if (oSetRenderState) return oSetRenderState(dev, state, value);
+    return D3D_OK;
+}
+
+HRESULT APIENTRY hkDrawIndexedPrimitive(IDirect3DDevice9* dev, D3DPRIMITIVETYPE Type, INT BaseVertexIndex, UINT MinVertexIndex, UINT NumVertices, UINT startIndex, UINT primCount) {
+    if (wallhackEnabled) {
+        if (oSetRenderState) {
+            oSetRenderState(dev, D3DRS_ZENABLE, D3DZB_FALSE);
+            oSetRenderState(dev, D3DRS_ZFUNC, D3DCMP_ALWAYS);
+        }
+    }
+    HRESULT hr = oDrawIndexedPrimitive ? oDrawIndexedPrimitive(dev, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount) : D3D_OK;
+    if (wallhackEnabled && oSetRenderState) {
+        oSetRenderState(dev, D3DRS_ZENABLE, D3DZB_TRUE);
+        oSetRenderState(dev, D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    }
+    return hr;
+}
+
+HRESULT APIENTRY hkDrawPrimitive(IDirect3DDevice9* dev, D3DPRIMITIVETYPE Type, UINT StartVertex, UINT PrimitiveCount) {
+    if (wallhackEnabled) {
+        if (oSetRenderState) {
+            oSetRenderState(dev, D3DRS_ZENABLE, D3DZB_FALSE);
+            oSetRenderState(dev, D3DRS_ZFUNC, D3DCMP_ALWAYS);
+        }
+    }
+    HRESULT hr = oDrawPrimitive ? oDrawPrimitive(dev, Type, StartVertex, PrimitiveCount) : D3D_OK;
+    if (wallhackEnabled && oSetRenderState) {
+        oSetRenderState(dev, D3DRS_ZENABLE, D3DZB_TRUE);
+        oSetRenderState(dev, D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    }
+    return hr;
+}
+
+// Hooked ProcessLineOfSight: let bullets pass through walls/objects
+bool __cdecl hkProcessLineOfSight(const void* origin, const void* target, void* outColPoint, void*& outEntity, bool buildings, bool vehicles, bool peds, bool objects, bool dummies, bool doSeeThroughCheck, bool doCameraIgnoreCheck, bool doShootThroughCheck) {
+    bool hit = false;
+    if (oProcessLineOfSight) {
+        hit = oProcessLineOfSight(origin, target, outColPoint, outEntity, buildings, vehicles, peds, objects, dummies, doSeeThroughCheck, doCameraIgnoreCheck, doShootThroughCheck);
+    }
+    if (hit && bulletPenetrationEnabled && outEntity) {
+        unsigned char type = *(unsigned char*)((BYTE*)outEntity + 0x36) & 0x07;
+        // 1=building, 4=object, 5=dummy -> let bullet pass through
+        if (type == 1 || type == 4 || type == 5) {
+            outEntity = nullptr;
+            return false;
+        }
+    }
+    return hit;
+}
+
 // Keyboard hook
 LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION && wParam == WM_KEYDOWN) {
@@ -608,22 +732,15 @@ DWORD WINAPI InitThread(LPVOID param) {
             LogMessage("Failed to install keyboard hook");
         }
 
-        // Hook SetCursorPos and ClipCursor to keep mouse free for the overlay
-        HMODULE user32 = GetModuleHandleA("user32.dll");
-        if (user32) {
-            void* scp = (void*)GetProcAddress(user32, "SetCursorPos");
-            void* cc = (void*)GetProcAddress(user32, "ClipCursor");
-            if (scp) {
-                oSetCursorPosHook = safetyhook::create_inline(scp, (void*)hkSetCursorPos);
-                oSetCursorPos = (SetCursorPos_t)oSetCursorPosHook.original<void*>();
-                LogMessage("SetCursorPos hooked");
-            }
-            if (cc) {
-                oClipCursorHook = safetyhook::create_inline(cc, (void*)hkClipCursor);
-                oClipCursor = (ClipCursor_t)oClipCursorHook.original<void*>();
-                LogMessage("ClipCursor hooked");
-            }
-        }
+        // SetCursorPos/ClipCursor hooks disabled for stability
+        LogMessage("SetCursorPos/ClipCursor hooks skipped (stability)");
+
+        // Hook ProcessLineOfSight (0x56BA00) for bullet penetration
+        void* pls = (void*)0x56BA00;
+        oProcessLineOfSightHook = safetyhook::create_inline(pls, (void*)hkProcessLineOfSight);
+        oProcessLineOfSight = (ProcessLineOfSight_t)oProcessLineOfSightHook.original<void*>();
+        if (oProcessLineOfSight) LogMessage("ProcessLineOfSight hooked");
+        else LogMessage("ProcessLineOfSight hook FAILED");
     } else {
         LogMessage("Failed to initialize Kiero!");
     }
