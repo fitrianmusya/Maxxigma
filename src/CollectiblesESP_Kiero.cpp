@@ -397,30 +397,37 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         ImDrawList* bg = ImGui::GetBackgroundDrawList();
         bg->AddRectFilled(ImVec2(0, 0), ImVec2(g_screenWidth, g_screenHeight), IM_COL32(0, 0, 0, 120));
         ImGui::Begin("Collectibles ESP Menu", &showMenu, ImGuiWindowFlags_AlwaysAutoResize);
-        ImGui::Checkbox("ESP Enabled", &espEnabled);
-        ImGui::Separator();
-        ImGui::Checkbox("Horseshoes", &horseshoesEnabled);
-        ImGui::Checkbox("Spray Tags", &sprayTagsEnabled);
-        ImGui::Checkbox("Oysters", &oystersEnabled);
-        ImGui::Checkbox("Snapshots", &snapshotsEnabled);
-        ImGui::Separator();
-        ImGui::Checkbox("Wallhack (extended range)", &wallhackEnabled);
-        ImGui::Checkbox("Noclip (walk through walls)", &noclipEnabled);
-        ImGui::Checkbox("Bullets through walls", &bulletPenetrationEnabled);
-        if (ImGui::Button("Enable All")) {
-            espEnabled = true;
-            horseshoesEnabled = true;
-            sprayTagsEnabled = true;
-            oystersEnabled = true;
-            snapshotsEnabled = true;
+        if (ImGui::CollapsingHeader("ESP", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::Checkbox("ESP Enabled", &espEnabled);
+            ImGui::Checkbox("Horseshoes", &horseshoesEnabled);
+            ImGui::Checkbox("Spray Tags", &sprayTagsEnabled);
+            ImGui::Checkbox("Oysters", &oystersEnabled);
+            ImGui::Checkbox("Snapshots", &snapshotsEnabled);
+            if (ImGui::Button("Enable All")) {
+                espEnabled = true;
+                horseshoesEnabled = true;
+                sprayTagsEnabled = true;
+                oystersEnabled = true;
+                snapshotsEnabled = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Disable All")) {
+                espEnabled = false;
+                horseshoesEnabled = false;
+                sprayTagsEnabled = false;
+                oystersEnabled = false;
+                snapshotsEnabled = false;
+            }
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Disable All")) {
-            espEnabled = false;
-            horseshoesEnabled = false;
-            sprayTagsEnabled = false;
-            oystersEnabled = false;
-            snapshotsEnabled = false;
+        if (ImGui::CollapsingHeader("Cheats")) {
+            ImGui::Text("Type cheat codes in-game:");
+            ImGui::BulletText("DRAW, ESPHORSE, ESPSPRAY");
+            ImGui::BulletText("ESPOYSTER, ESPSNAP, ESPALL, ESPOFF");
+        }
+        if (ImGui::CollapsingHeader("Hacks")) {
+            ImGui::Checkbox("Wallhack (extended range)", &wallhackEnabled);
+            ImGui::Checkbox("Noclip (walk through walls)", &noclipEnabled);
+            ImGui::Checkbox("Bullets through walls", &bulletPenetrationEnabled);
         }
         ImGui::End();
         if (!showMenu && g_menuFrozen) {
