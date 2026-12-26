@@ -84,6 +84,8 @@ static bool wallhackEnabled = false;
 static bool noclipEnabled = false;
 static bool bulletPenetrationEnabled = false;
 static bool vehicleNoclipEnabled = false;
+static bool vehicleHeightLock = false;
+static float vehicleLockZ = 0.0f;
 static HHOOK keyboardHook = NULL;
 static float g_savedTimeScale = 1.0f;
 static bool g_menuFrozen = false;
@@ -682,6 +684,22 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         }
     }
 
+    // Vehicle height lock (F8)
+    {
+        uintptr_t veh = *reinterpret_cast<uintptr_t*>(0xBA18FC);
+        uintptr_t m = veh ? *reinterpret_cast<uintptr_t*>(veh + 0x14) : 0;
+        if (!m) vehicleHeightLock = false;
+        else {
+            float& z = *reinterpret_cast<float*>(m + 0x38);
+            float& vz = *reinterpret_cast<float*>(veh + 0x4C);
+            static bool f8prev = false;
+            bool f8now = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+            if (f8now && !f8prev) { vehicleHeightLock = !vehicleHeightLock; vehicleLockZ = z; }
+            f8prev = f8now;
+            if (vehicleHeightLock && z < vehicleLockZ) { z = vehicleLockZ; if (vz < 0) vz = 0; }
+        }
+    }
+
     if (g_pFont && g_pLine) {
         RenderESP();
         RenderNPCs();
@@ -727,6 +745,7 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
             ImGui::Checkbox("Noclip (walk through walls)", &noclipEnabled);
             ImGui::Checkbox("Bullets through walls", &bulletPenetrationEnabled);
             ImGui::Checkbox("Vehicle Noclip (F7)", &vehicleNoclipEnabled);
+            ImGui::Checkbox("Vehicle Height Lock (F8)", &vehicleHeightLock);
         }
         ImGui::End();
         if (!showMenu && g_menuFrozen) {
