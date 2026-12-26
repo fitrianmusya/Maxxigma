@@ -596,19 +596,17 @@ HRESULT APIENTRY hkDrawPrimitive(IDirect3DDevice9* dev, D3DPRIMITIVETYPE Type, U
 
 // Hooked ProcessLineOfSight: let bullets pass through walls/objects
 bool __cdecl hkProcessLineOfSight(const void* origin, const void* target, void* outColPoint, void*& outEntity, bool buildings, bool vehicles, bool peds, bool objects, bool dummies, bool doSeeThroughCheck, bool doCameraIgnoreCheck, bool doShootThroughCheck) {
-    bool hit = false;
+    if (bulletPenetrationEnabled) {
+        // Ignore world geometry so the trace reaches peds/vehicles behind walls
+        buildings = false;
+        objects = false;
+        dummies = false;
+        doShootThroughCheck = true;
+    }
     if (oProcessLineOfSight) {
-        hit = oProcessLineOfSight(origin, target, outColPoint, outEntity, buildings, vehicles, peds, objects, dummies, doSeeThroughCheck, doCameraIgnoreCheck, doShootThroughCheck);
+        return oProcessLineOfSight(origin, target, outColPoint, outEntity, buildings, vehicles, peds, objects, dummies, doSeeThroughCheck, doCameraIgnoreCheck, doShootThroughCheck);
     }
-    if (hit && bulletPenetrationEnabled && outEntity) {
-        unsigned char type = *(unsigned char*)((BYTE*)outEntity + 0x36) & 0x07;
-        // 1=building, 4=object, 5=dummy -> let bullet pass through
-        if (type == 1 || type == 4 || type == 5) {
-            outEntity = nullptr;
-            return false;
-        }
-    }
-    return hit;
+    return false;
 }
 
 // Keyboard hook
