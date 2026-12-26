@@ -33,6 +33,12 @@ typedef bool (__cdecl* ProcessLineOfSight_t)(const void*, const void*, void*, vo
 static ProcessLineOfSight_t oProcessLineOfSight = NULL;
 static safetyhook::InlineHook oProcessLineOfSightHook;
 
+// Vehicle noclip (ProcessColModels)
+struct ColPoint { float point[3]; float pad; float normal[3]; char rest[0x2C - 0x1C]; };
+typedef int (__cdecl* ProcessColModels_t)(const void*, void*, const void*, void*, ColPoint*, ColPoint*, float*, bool);
+static ProcessColModels_t oProcessColModels = NULL;
+static safetyhook::InlineHook oProcessColModelsHook;
+
 typedef HRESULT(APIENTRY* SetRenderState_t)(IDirect3DDevice9*, D3DRENDERSTATETYPE, DWORD);
 static SetRenderState_t oSetRenderState = NULL;
 static bool s_renderStateHooked = false;
@@ -77,6 +83,7 @@ static bool npcSkeletonEnabled = false;
 static bool wallhackEnabled = false;
 static bool noclipEnabled = false;
 static bool bulletPenetrationEnabled = false;
+static bool vehicleNoclipEnabled = false;
 static HHOOK keyboardHook = NULL;
 static float g_savedTimeScale = 1.0f;
 static bool g_menuFrozen = false;
@@ -719,6 +726,7 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
             ImGui::Checkbox("Wallhack (extended range)", &wallhackEnabled);
             ImGui::Checkbox("Noclip (walk through walls)", &noclipEnabled);
             ImGui::Checkbox("Bullets through walls", &bulletPenetrationEnabled);
+            ImGui::Checkbox("Vehicle Noclip (F7)", &vehicleNoclipEnabled);
         }
         ImGui::End();
         if (!showMenu && g_menuFrozen) {
@@ -917,10 +925,35 @@ bool __cdecl hkProcessLineOfSight(const void* origin, const void* target, void* 
     return false;
 }
 
+// Hooked ProcessColModels: let vehicle pass through walls
+int __cdecl hkProcessColModels(const void* matA, void* colA, const void* matB, void* colB,
+                              ColPoint* spheres, ColPoint* lines, float* dists, bool flag) {
+    int n = oProcessColModels ? oProcessColModels(matA, colA, matB, colB, spheres, lines, dists, flag) : 0;
+
+    uintptr_t veh = *reinterpret_cast<uintptr_t*>(0xBA18FC);
+    if (!vehicleNoclipEnabled || !veh) return n;
+
+    const void* vm = *reinterpret_cast<const void**>(veh + 0x14);
+    if (matA != vm && matB != vm) return n;
+
+    int kept = 0;
+    for (int i = 0; i < n; i++) {
+        if (std::fabs(spheres[i].normal[2]) > 0.6f)
+            spheres[kept++] = spheres[i];
+    }
+    return kept;
+}
+
 // Keyboard hook
 LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION && wParam == WM_KEYDOWN) {
         KBDLLHOOKSTRUCT* kbd = (KBDLLHOOKSTRUCT*)lParam;
+
+        if (kbd->vkCode == VK_F7) {
+            vehicleNoclipEnabled = !vehicleNoclipEnabled;
+            LogMessage(vehicleNoclipEnabled ? "Vehicle Noclip: ON" : "Vehicle Noclip: OFF");
+            return 1;
+        }
 
         // Hotkey: CTRL + SHIFT + B toggles mod menu
         if (kbd->vkCode == 'B' &&
@@ -1094,6 +1127,13 @@ DWORD WINAPI InitThread(LPVOID param) {
         oProcessLineOfSight = (ProcessLineOfSight_t)oProcessLineOfSightHook.original<void*>();
         if (oProcessLineOfSight) LogMessage("ProcessLineOfSight hooked");
         else LogMessage("ProcessLineOfSight hook FAILED");
+
+        // Hook ProcessColModels (0x4185C0) for vehicle noclip
+        void* pcm = (void*)0x4185C0;
+        oProcessColModelsHook = safetyhook::create_inline(pcm, (void*)hkProcessColModels);
+        oProcessColModels = (ProcessColModels_t)oProcessColModelsHook.original<void*>();
+        if (oProcessColModels) LogMessage("ProcessColModels hooked");
+        else LogMessage("ProcessColModels hook FAILED");
     } else {
         LogMessageF("CRITICAL ERROR: Failed to initialize Kiero! Status code: %d", (int)kieroStatus);
         LogMessage("Possible causes:");
