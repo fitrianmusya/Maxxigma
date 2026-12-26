@@ -297,31 +297,31 @@ static GetBonePosition_t pGetBonePosition = (GetBonePosition_t)0x5E4280;
 // Bone ids (approximate GTA SA ped bone indices)
 static const int BONE_ROOT = 0;
 static const int BONE_PELVIS = 1;
-static const int BONE_SPINE = 2;
 static const int BONE_SPINE1 = 3;
-static const int BONE_NECK = 4;
-static const int BONE_HEAD = 5;
-static const int BONE_L_CLAVICLE = 6;
-static const int BONE_L_UPPERARM = 7;
-static const int BONE_L_FOREARM = 8;
-static const int BONE_L_HAND = 9;
-static const int BONE_R_CLAVICLE = 10;
-static const int BONE_R_UPPERARM = 11;
-static const int BONE_R_FOREARM = 12;
-static const int BONE_R_HAND = 13;
-static const int BONE_L_THIGH = 14;
-static const int BONE_L_CALF = 15;
-static const int BONE_L_FOOT = 16;
-static const int BONE_R_THIGH = 17;
-static const int BONE_R_CALF = 18;
-static const int BONE_R_FOOT = 19;
+static const int BONE_UPPERTORSO = 4;
+static const int BONE_NECK = 5;
+static const int BONE_HEAD = 8;
+static const int BONE_R_CLAVICLE = 21;
+static const int BONE_R_UPPERARM = 22;
+static const int BONE_R_FOREARM = 23;
+static const int BONE_R_HAND = 24;
+static const int BONE_L_CLAVICLE = 31;
+static const int BONE_L_UPPERARM = 32;
+static const int BONE_L_FOREARM = 33;
+static const int BONE_L_HAND = 34;
+static const int BONE_L_THIGH = 41;
+static const int BONE_L_CALF = 42;
+static const int BONE_L_FOOT = 43;
+static const int BONE_R_THIGH = 51;
+static const int BONE_R_CALF = 52;
+static const int BONE_R_FOOT = 53;
 
 // Skeleton bone connections
 static const int bonePairs[][2] = {
     {BONE_HEAD, BONE_NECK},
-    {BONE_NECK, BONE_SPINE1},
-    {BONE_SPINE1, BONE_SPINE},
-    {BONE_SPINE, BONE_PELVIS},
+    {BONE_NECK, BONE_UPPERTORSO},
+    {BONE_UPPERTORSO, BONE_SPINE1},
+    {BONE_SPINE1, BONE_PELVIS},
     {BONE_PELVIS, BONE_ROOT},
     {BONE_NECK, BONE_L_CLAVICLE},
     {BONE_L_CLAVICLE, BONE_L_UPPERARM},
@@ -365,7 +365,7 @@ void RenderNPCs() {
 
     LogMessageF("RenderNPCs: pool size=%d, objects=%p, flags=%p", pedPool->size, pedPool->objects, pedPool->flags);
 
-    const float maxDist = 300.0f;
+    const float maxDist = 50.0f;
     int drawn = 0;
     int validPos = 0;
     int inRange = 0;
@@ -389,6 +389,19 @@ void RenderNPCs() {
         if (dist <= maxDist) inRange++;
 
         if (dist > maxDist) continue;
+
+        // Draw skeleton
+        if (npcSkeletonEnabled) {
+            for (size_t k = 0; k < sizeof(bonePairs)/sizeof(bonePairs[0]); k++) {
+                float x1,y1,z1,x2,y2,z2;
+                if (!GetPedBoneWorld((int)ped, bonePairs[k][0], x1,y1,z1)) continue;
+                if (!GetPedBoneWorld((int)ped, bonePairs[k][1], x2,y2,z2)) continue;
+                float sx1,sy1,sx2,sy2;
+                if (!WorldToScreen(x1,y1,z1,sx1,sy1)) continue;
+                if (!WorldToScreen(x2,y2,z2,sx2,sy2)) continue;
+                DrawLine(sx1, sy1, sx2, sy2, D3DCOLOR_ARGB(255, 0, 255, 0));
+            }
+        }
 
         // Draw label
         float sx, sy;
