@@ -86,6 +86,7 @@ static constexpr uintptr_t PC_TEMP_MOUSE_STATE_ADDR    = 0xB73404; // 3 contiguo
 static constexpr uintptr_t TIMER_MS_ADDR               = 0xB7CB84; // CTimer::m_snTimeInMilliseconds
 static constexpr uintptr_t PED_WEAPONS_OFFSET          = 0x5A0;    // CPed::m_aWeapons[13]
 static constexpr uintptr_t PED_ACTIVE_SLOT_OFFSET      = 0x718;    // CPed::m_nSelectedWepSlot
+static constexpr uintptr_t PED_HEALTH_OFFSET           = 0x540;    // CPed::m_fHealth
 static constexpr uintptr_t WEAPON_STRUCT_SIZE          = 0x1C;     // sizeof(CWeapon)
 static constexpr uintptr_t WEAPON_NEXT_SHOT_OFFSET     = 0x10;     // CWeapon::m_nTimeForNextShot
 static constexpr uintptr_t WEAPON_TYPE_OFFSET          = 0x0;      // CWeapon::m_nType
@@ -143,6 +144,16 @@ static bool g_vehicleHeightLock = false;
 static float g_vehicleLockZ = 0.0f;
 static bool g_rapidFireEnabled = false;
 static float g_bulletSpeedMultiplier = 5.0f;
+static bool g_magicBulletEnabled = false;
+static bool g_drawMagicFov = true;
+static float g_magicBulletFov = 160.0f;
+static float g_magicBulletMaxDist = 100.0f;
+static std::atomic<bool> g_magicTargetValid{false};
+static float g_magicTargetX = 0.0f;
+static float g_magicTargetY = 0.0f;
+static float g_magicTargetZ = 0.0f;
+static float g_magicTargetScreenX = 0.0f;
+static float g_magicTargetScreenY = 0.0f;
 
 static HHOOK g_keyboardHook = nullptr;
 
@@ -482,6 +493,94 @@ static void RenderNPCs(ImDrawList* dl) {
 }
 
 // ============================================================================
+// Magic Bullet (Silent Aim inside screen FOV circle)
+// ============================================================================
+static void UpdateMagicBulletTarget() {
+    if (!g_magicBulletEnabled) {
+        g_magicTargetValid.store(false);
+        return;
+    }
+
+    float playerX = 0.0f, playerY = 0.0f, playerZ = 0.0f;
+    if (!GetPlayerPosition(playerX, playerY, playerZ)) {
+        g_magicTargetValid.store(false);
+        return;
+    }
+
+    uintptr_t playerPed = *reinterpret_cast<const uintptr_t*>(PLAYER_PED_PTR_ADDR);
+    CPool* pedPool = *reinterpret_cast<CPool* const*>(PED_POOL_PTR_ADDR);
+    if (!pedPool || !pedPool->objects || !pedPool->flags || pedPool->size <= 0 || pedPool->size > 10000) {
+        g_magicTargetValid.store(false);
+        return;
+    }
+
+    const float cx = g_screenWidth * 0.5f;
+    const float cy = g_screenHeight * 0.5f;
+    float bestFovDist = g_magicBulletFov;
+    bool found = false;
+    float bestWX = 0.0f, bestWY = 0.0f, bestWZ = 0.0f;
+    float bestSX = 0.0f, bestSY = 0.0f;
+
+    for (int i = 0; i < pedPool->size; ++i) {
+        if (pedPool->flags[i] & 0x80) continue;
+
+        void* ped = reinterpret_cast<void*>(static_cast<char*>(pedPool->objects) + i * 0x7C4);
+        if (!ped || reinterpret_cast<uintptr_t>(ped) == playerPed) continue;
+
+        float health = *reinterpret_cast<const float*>(static_cast<char*>(ped) + PED_HEALTH_OFFSET);
+        if (health <= 0.0f) continue;
+
+        float hx = 0.0f, hy = 0.0f, hz = 0.0f;
+        if (!GetPedBoneWorld(ped, BONE_HEAD, hx, hy, hz)) {
+            void* mat = *reinterpret_cast<void**>(static_cast<char*>(ped) + 0x14);
+            if (!mat) continue;
+            const float* ppos = reinterpret_cast<const float*>(static_cast<char*>(mat) + 0x30);
+            hx = ppos[0]; hy = ppos[1]; hz = ppos[2] + 0.6f;
+        }
+
+        float worldDist = Distance3D(playerX, playerY, playerZ, hx, hy, hz);
+        if (worldDist > g_magicBulletMaxDist) continue;
+
+        float sx = 0.0f, sy = 0.0f;
+        if (!WorldToScreen(hx, hy, hz, sx, sy)) continue;
+
+        float dx = sx - cx;
+        float dy = sy - cy;
+        float fovDist = std::sqrt(dx * dx + dy * dy);
+        if (fovDist < bestFovDist) {
+            bestFovDist = fovDist;
+            bestWX = hx; bestWY = hy; bestWZ = hz;
+            bestSX = sx; bestSY = sy;
+            found = true;
+        }
+    }
+
+    if (found) {
+        g_magicTargetX = bestWX;
+        g_magicTargetY = bestWY;
+        g_magicTargetZ = bestWZ;
+        g_magicTargetScreenX = bestSX;
+        g_magicTargetScreenY = bestSY;
+        g_magicTargetValid.store(true);
+    } else {
+        g_magicTargetValid.store(false);
+    }
+}
+
+static void RenderMagicBulletOverlay(ImDrawList* dl) {
+    if (!g_magicBulletEnabled || !g_drawMagicFov || !dl) return;
+
+    const ImVec2 center(g_screenWidth * 0.5f, g_screenHeight * 0.5f);
+    dl->AddCircle(center, g_magicBulletFov, IM_COL32(255, 255, 255, 110), 64, 1.2f);
+
+    if (g_magicTargetValid.load()) {
+        const ImVec2 targetPos(g_magicTargetScreenX, g_magicTargetScreenY);
+        dl->AddCircleFilled(targetPos, 4.0f, IM_COL32(255, 60, 60, 230));
+        dl->AddLine(center, targetPos, IM_COL32(255, 60, 60, 140), 1.0f);
+    }
+}
+
+// ============================================================================
 // Collectibles ESP
 // ============================================================================
 static void RenderESP(ImDrawList* dl) {
@@ -693,6 +792,16 @@ static void RenderMenu() {
             ImGui::Checkbox("Rapid Fire / Fast Bullets", &g_rapidFireEnabled);
             ImGui::SetNextItemWidth(-1.0f);
             ImGui::SliderFloat("##BulletSpeed", &g_bulletSpeedMultiplier, 1.0f, 10.0f, "Bullet Speed: %.1fx");
+
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Checkbox("Magic Bullet (Silent Aim)", &g_magicBulletEnabled);
+            ImGui::SameLine(230.0f);
+            ImGui::Checkbox("FOV Circle", &g_drawMagicFov);
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderFloat("##MagicFov", &g_magicBulletFov, 40.0f, 400.0f, "Magic FOV: %.0f px");
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderFloat("##MagicDist", &g_magicBulletMaxDist, 10.0f, 250.0f, "Magic Max Dist: %.0f m");
 
             ImGui::EndTabItem();
         }
@@ -1000,8 +1109,10 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         }
     }
 
+    UpdateMagicBulletTarget();
+
     // Only run ImGui frame when something actually needs rendering
-    const bool needRender = g_showMenu || g_espEnabled || g_npcEspEnabled;
+    const bool needRender = g_showMenu || g_espEnabled || g_npcEspEnabled || (g_magicBulletEnabled && g_drawMagicFov);
     if (g_imguiInitialized && needRender) {
         ImGui_ImplDX9_NewFrame();
         ImGui_ImplWin32_NewFrame();
@@ -1010,6 +1121,7 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         ImDrawList* bg = ImGui::GetBackgroundDrawList();
         RenderESP(bg);
         RenderNPCs(bg);
+        RenderMagicBulletOverlay(bg);
 
         if (g_showMenu) {
             bg->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(g_screenWidth, g_screenHeight), IM_COL32(0, 0, 0, 120));
@@ -1120,8 +1232,28 @@ bool __cdecl hkProcessLineOfSight(
         dummies = false;
         doShootThroughCheck = true;
     }
+
+    RwV3d redirectedTarget = {0.0f, 0.0f, 0.0f};
+    const void* finalTarget = target;
+
+    if (g_magicBulletEnabled && g_magicTargetValid.load() && peds && origin && target && !g_showMenu) {
+        const auto* orig = reinterpret_cast<const RwV3d*>(origin);
+        const auto* targ = reinterpret_cast<const RwV3d*>(target);
+        float px = 0.0f, py = 0.0f, pz = 0.0f;
+        if (GetPlayerPosition(px, py, pz)) {
+            float originDist = Distance3D(orig->x, orig->y, orig->z, px, py, pz);
+            float rayLen = Distance3D(orig->x, orig->y, orig->z, targ->x, targ->y, targ->z);
+            if (originDist < 12.0f && rayLen > 2.0f) {
+                redirectedTarget.x = g_magicTargetX;
+                redirectedTarget.y = g_magicTargetY;
+                redirectedTarget.z = g_magicTargetZ;
+                finalTarget = &redirectedTarget;
+            }
+        }
+    }
+
     if (oProcessLineOfSight) {
-        return oProcessLineOfSight(origin, target, outColPoint, outEntity,
+        return oProcessLineOfSight(origin, finalTarget, outColPoint, outEntity,
                                    buildings, vehicles, peds, objects, dummies,
                                    doSeeThroughCheck, doCameraIgnoreCheck, doShootThroughCheck);
     }
