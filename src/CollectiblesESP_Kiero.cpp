@@ -341,22 +341,12 @@ static const int bonePairs[][2] = {
 
 bool GetPedBoneWorld(int ped, int boneId, float& x, float& y, float& z) {
     if (!ped || IsBadReadPtr((void*)ped, 4)) return false;
-    static jmp_buf jb;
-    auto handler = [](int){ longjmp(jb, 1); };
-    signal(SIGSEGV, handler);
     RwV3d out = {0,0,0};
-    if (setjmp(jb) == 0) {
-        pGetBonePosition((void*)ped, &out, boneId, false);
-    } else {
-        signal(SIGSEGV, SIG_DFL);
-        return false;
-    }
-    signal(SIGSEGV, SIG_DFL);
+    pGetBonePosition((void*)ped, &out, boneId, false);
     if (out.x == 0 && out.y == 0 && out.z == 0) return false;
     x = out.x; y = out.y; z = out.z;
     return true;
 }
-
 void RenderNPCs() {
     if (!npcEspEnabled) return;
     if (!g_pFont || !g_pLine) return;
