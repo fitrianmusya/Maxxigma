@@ -47,16 +47,3 @@ target_link_libraries(CollectiblesESP_Kiero PRIVATE
 )
 target_link_options(CollectiblesESP_Kiero PRIVATE -static)
 
-# Simple test ASI to verify ASI Loader works
-add_library(TestASI_Simple SHARED
-    src/TestASI_Simple.cpp
-)
-set_target_properties(TestASI_Simple PROPERTIES
-    OUTPUT_NAME "TestASI_Simple"
-    SUFFIX ".asi"
-    PREFIX ""
-)
-target_link_libraries(TestASI_Simple PRIVATE
-    shell32
-)
-target_link_options(TestASI_Simple PRIVATE -static)
