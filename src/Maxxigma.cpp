@@ -83,6 +83,19 @@ static constexpr uintptr_t PROCESS_LINE_OF_SIGHT_ADDR  = 0x56BA00;
 static constexpr uintptr_t PROCESS_COL_MODELS_ADDR     = 0x4185C0;
 static constexpr uintptr_t UPDATE_MOUSE_ADDR           = 0x53F3C0;
 static constexpr uintptr_t PC_TEMP_MOUSE_STATE_ADDR    = 0xB73404; // 3 contiguous CMouseControllerState (0x14 each)
+static constexpr uintptr_t TIMER_MS_ADDR               = 0xB7CB84; // CTimer::m_snTimeInMilliseconds
+static constexpr uintptr_t PED_WEAPONS_OFFSET          = 0x5A0;    // CPed::m_aWeapons[13]
+static constexpr uintptr_t PED_ACTIVE_SLOT_OFFSET      = 0x718;    // CPed::m_nSelectedWepSlot
+static constexpr uintptr_t WEAPON_STRUCT_SIZE          = 0x1C;     // sizeof(CWeapon)
+static constexpr uintptr_t WEAPON_NEXT_SHOT_OFFSET     = 0x10;     // CWeapon::m_nTimeForNextShot
+static constexpr uintptr_t WEAPON_TYPE_OFFSET          = 0x0;      // CWeapon::m_nType
+static constexpr uintptr_t GET_WEAPON_INFO_ADDR        = 0x743C60; // CWeaponInfo::GetWeaponInfo(eWeaponType, skill)
+static constexpr uintptr_t WEPINFO_ANIM_LOOP_START     = 0x40;     // float
+static constexpr uintptr_t WEPINFO_ANIM_LOOP_END       = 0x44;     // float
+static constexpr uintptr_t WEPINFO_ANIM_LOOP_FIRE      = 0x48;     // float
+static constexpr uintptr_t WEPINFO_ANIM_LOOP2_START    = 0x4C;     // float
+static constexpr uintptr_t WEPINFO_ANIM_LOOP2_END      = 0x50;     // float
+static constexpr uintptr_t WEPINFO_ANIM_LOOP2_FIRE     = 0x54;     // float
 
 // ============================================================================
 // Global State
@@ -128,6 +141,8 @@ static bool g_bulletPenetrationEnabled = false;
 static bool g_vehicleNoclipEnabled = false;
 static bool g_vehicleHeightLock = false;
 static float g_vehicleLockZ = 0.0f;
+static bool g_rapidFireEnabled = false;
+static float g_bulletSpeedMultiplier = 5.0f;
 
 static HHOOK g_keyboardHook = nullptr;
 
@@ -673,6 +688,12 @@ static void RenderMenu() {
                 ImGui::EndTable();
             }
 
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Checkbox("Rapid Fire / Fast Bullets", &g_rapidFireEnabled);
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderFloat("##BulletSpeed", &g_bulletSpeedMultiplier, 1.0f, 10.0f, "Bullet Speed: %.1fx");
+
             ImGui::EndTabItem();
         }
 
@@ -710,6 +731,87 @@ static void RenderMenu() {
     if (!menuOpen && g_showMenu) {
         SetMenuOpen(false);
     }
+}
+
+// ============================================================================
+// Rapid Fire (scales CWeaponInfo anim loop + m_nTimeForNextShot)
+// ============================================================================
+typedef void*(__cdecl* GetWeaponInfo_t)(int, unsigned char);
+static GetWeaponInfo_t pGetWeaponInfo = reinterpret_cast<GetWeaponInfo_t>(GET_WEAPON_INFO_ADDR);
+
+struct SavedWeaponAnim {
+    void* info = nullptr;
+    float start1 = 0.0f, end1 = 0.0f, fire1 = 0.0f;
+    float start2 = 0.0f, end2 = 0.0f, fire2 = 0.0f;
+};
+
+static int g_rfActiveWeaponType = -1;
+static float g_rfAppliedMult = 1.0f;
+static SavedWeaponAnim g_rfSaved[3];
+
+static void RestoreRapidFireWeapon() {
+    if (g_rfActiveWeaponType < 0) return;
+    for (int skill = 0; skill < 3; ++skill) {
+        if (!g_rfSaved[skill].info) continue;
+        uint8_t* p = static_cast<uint8_t*>(g_rfSaved[skill].info);
+        *reinterpret_cast<float*>(p + WEPINFO_ANIM_LOOP_START)  = g_rfSaved[skill].start1;
+        *reinterpret_cast<float*>(p + WEPINFO_ANIM_LOOP_END)    = g_rfSaved[skill].end1;
+        *reinterpret_cast<float*>(p + WEPINFO_ANIM_LOOP_FIRE)   = g_rfSaved[skill].fire1;
+        *reinterpret_cast<float*>(p + WEPINFO_ANIM_LOOP2_START) = g_rfSaved[skill].start2;
+        *reinterpret_cast<float*>(p + WEPINFO_ANIM_LOOP2_END)   = g_rfSaved[skill].end2;
+        *reinterpret_cast<float*>(p + WEPINFO_ANIM_LOOP2_FIRE)  = g_rfSaved[skill].fire2;
+        g_rfSaved[skill].info = nullptr;
+    }
+    g_rfActiveWeaponType = -1;
+    g_rfAppliedMult = 1.0f;
+}
+
+static void ApplyRapidFireWeapon(int weaponType, float mult) {
+    // Only firearm/projectile IDs (colt45=22 .. minigun=38)
+    if (weaponType < 22 || weaponType > 38 || mult <= 1.0f) {
+        RestoreRapidFireWeapon();
+        return;
+    }
+
+    if (g_rfActiveWeaponType == weaponType && std::fabs(g_rfAppliedMult - mult) < 0.01f) {
+        return;
+    }
+
+    if (g_rfActiveWeaponType != weaponType) {
+        RestoreRapidFireWeapon();
+        for (int skill = 0; skill < 3; ++skill) {
+            void* info = pGetWeaponInfo(weaponType, static_cast<unsigned char>(skill));
+            if (!info) continue;
+            uint8_t* p = static_cast<uint8_t*>(info);
+            g_rfSaved[skill].info   = info;
+            g_rfSaved[skill].start1 = *reinterpret_cast<const float*>(p + WEPINFO_ANIM_LOOP_START);
+            g_rfSaved[skill].end1   = *reinterpret_cast<const float*>(p + WEPINFO_ANIM_LOOP_END);
+            g_rfSaved[skill].fire1  = *reinterpret_cast<const float*>(p + WEPINFO_ANIM_LOOP_FIRE);
+            g_rfSaved[skill].start2 = *reinterpret_cast<const float*>(p + WEPINFO_ANIM_LOOP2_START);
+            g_rfSaved[skill].end2   = *reinterpret_cast<const float*>(p + WEPINFO_ANIM_LOOP2_END);
+            g_rfSaved[skill].fire2  = *reinterpret_cast<const float*>(p + WEPINFO_ANIM_LOOP2_FIRE);
+        }
+        g_rfActiveWeaponType = weaponType;
+    }
+
+    for (int skill = 0; skill < 3; ++skill) {
+        if (!g_rfSaved[skill].info) continue;
+        uint8_t* p = static_cast<uint8_t*>(g_rfSaved[skill].info);
+
+        float s1 = g_rfSaved[skill].start1, e1 = g_rfSaved[skill].end1, f1 = g_rfSaved[skill].fire1;
+        if (e1 > s1 && s1 >= 0.0f && e1 < 10.0f && f1 >= s1 && f1 <= e1) {
+            *reinterpret_cast<float*>(p + WEPINFO_ANIM_LOOP_END)  = s1 + (e1 - s1) / mult;
+            *reinterpret_cast<float*>(p + WEPINFO_ANIM_LOOP_FIRE) = s1 + (f1 - s1) / mult;
+        }
+
+        float s2 = g_rfSaved[skill].start2, e2 = g_rfSaved[skill].end2, f2 = g_rfSaved[skill].fire2;
+        if (e2 > s2 && s2 >= 0.0f && e2 < 10.0f && f2 >= s2 && f2 <= e2) {
+            *reinterpret_cast<float*>(p + WEPINFO_ANIM_LOOP2_END)  = s2 + (e2 - s2) / mult;
+            *reinterpret_cast<float*>(p + WEPINFO_ANIM_LOOP2_FIRE) = s2 + (f2 - s2) / mult;
+        }
+    }
+
+    g_rfAppliedMult = mult;
 }
 
 HRESULT __stdcall hkReset(LPDIRECT3DDEVICE9 pDevice, D3DPRESENT_PARAMETERS* pPresentationParameters) {
@@ -797,6 +899,42 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
                 entFlags[0] |= 0x02;
                 g_noclipWasEnabled = false;
             }
+        }
+    }
+
+    // Rapid Fire / Fast Bullet Speed (patches active weapon's CWeaponInfo anim loop + shot cooldown)
+    {
+        static uint32_t s_lastScaledShot = 0;
+        static uint8_t s_lastSlot = 255;
+        if (g_rapidFireEnabled && g_bulletSpeedMultiplier > 1.0f) {
+            uintptr_t player = *reinterpret_cast<const uintptr_t*>(PLAYER_PED_PTR_ADDR);
+            if (player) {
+                uint8_t slot = *reinterpret_cast<const uint8_t*>(player + PED_ACTIVE_SLOT_OFFSET);
+                if (slot < 13) {
+                    uintptr_t wep = player + PED_WEAPONS_OFFSET + static_cast<uintptr_t>(slot) * WEAPON_STRUCT_SIZE;
+                    int weaponType = *reinterpret_cast<const int*>(wep + WEAPON_TYPE_OFFSET);
+                    ApplyRapidFireWeapon(weaponType, g_bulletSpeedMultiplier);
+
+                    if (!g_showMenu) {
+                        uint32_t nowMs = *reinterpret_cast<const uint32_t*>(TIMER_MS_ADDR);
+                        uint32_t* nextShot = reinterpret_cast<uint32_t*>(wep + WEAPON_NEXT_SHOT_OFFSET);
+                        if (*nextShot > nowMs && (*nextShot - nowMs) < 5000 &&
+                            (*nextShot != s_lastScaledShot || slot != s_lastSlot)) {
+                            uint32_t remaining = *nextShot - nowMs;
+                            uint32_t scaled = static_cast<uint32_t>(static_cast<float>(remaining) / g_bulletSpeedMultiplier);
+                            *nextShot = nowMs + scaled;
+                            s_lastScaledShot = *nextShot;
+                            s_lastSlot = slot;
+                        }
+                    }
+                } else {
+                    RestoreRapidFireWeapon();
+                }
+            }
+        } else {
+            RestoreRapidFireWeapon();
+            s_lastScaledShot = 0;
+            s_lastSlot = 255;
         }
     }
 
@@ -1222,6 +1360,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         }
     } else if (reason == DLL_PROCESS_DETACH) {
         g_isUnloading.store(true);
+        RestoreRapidFireWeapon();
 
         if (g_initThreadId) {
             PostThreadMessageA(g_initThreadId, WM_QUIT, 0, 0);
