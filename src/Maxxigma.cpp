@@ -39,6 +39,7 @@ struct ColPoint {
     char rest[0x2C - 0x1C];
 };
 typedef int(__cdecl* ProcessColModels_t)(const void*, void*, const void*, void*, ColPoint*, ColPoint*, float*, bool);
+typedef void(__thiscall* UpdateMouse_t)(void*);
 
 static EndScene_t oEndScene = nullptr;
 static Reset_t oReset = nullptr;
@@ -46,6 +47,7 @@ static SetCursorPos_t oSetCursorPos = nullptr;
 static ClipCursor_t oClipCursor = nullptr;
 static ProcessLineOfSight_t oProcessLineOfSight = nullptr;
 static ProcessColModels_t oProcessColModels = nullptr;
+static UpdateMouse_t oUpdateMouse = nullptr;
 
 static safetyhook::InlineHook oEndSceneHook;
 static safetyhook::InlineHook oResetHook;
@@ -53,6 +55,7 @@ static safetyhook::InlineHook oSetCursorPosHook;
 static safetyhook::InlineHook oClipCursorHook;
 static safetyhook::InlineHook oProcessLineOfSightHook;
 static safetyhook::InlineHook oProcessColModelsHook;
+static safetyhook::InlineHook oUpdateMouseHook;
 
 // ============================================================================
 // GTA SA v1.0 Memory Addresses
@@ -78,6 +81,8 @@ static constexpr uintptr_t CALC_SCREEN_COORS_ADDR      = 0x70CE30;
 static constexpr uintptr_t GET_BONE_POSITION_ADDR      = 0x5E4280;
 static constexpr uintptr_t PROCESS_LINE_OF_SIGHT_ADDR  = 0x56BA00;
 static constexpr uintptr_t PROCESS_COL_MODELS_ADDR     = 0x4185C0;
+static constexpr uintptr_t UPDATE_MOUSE_ADDR           = 0x53F3C0;
+static constexpr uintptr_t PC_TEMP_MOUSE_STATE_ADDR    = 0xB73404; // 3 contiguous CMouseControllerState (0x14 each)
 
 // ============================================================================
 // Global State
@@ -531,6 +536,10 @@ static void RenderESP(ImDrawList* dl) {
 // ============================================================================
 // Menu Freeze / Unfreeze (Fixes stuck time scale when closed via ImGui 'X')
 // ============================================================================
+static inline void ClearGameMouseState() {
+    std::memset(reinterpret_cast<void*>(PC_TEMP_MOUSE_STATE_ADDR), 0, 0x14 * 3);
+}
+
 void SetMenuOpen(bool open) {
     if (g_showMenu == open) return;
     g_showMenu = open;
@@ -543,6 +552,7 @@ void SetMenuOpen(bool open) {
         if (g_imguiInitialized) {
             ImGui::GetIO().MouseDrawCursor = true;
         }
+        ClearGameMouseState();
         LogMessage("Mod menu opened (game frozen)", true);
     } else {
         if (g_menuFrozen) {
@@ -553,6 +563,7 @@ void SetMenuOpen(bool open) {
             ImGui::GetIO().MouseDrawCursor = false;
         }
         while (ShowCursor(FALSE) >= 0) {}
+        ClearGameMouseState();
         LogMessage("Mod menu closed (game resumed)", true);
     }
 }
@@ -949,6 +960,17 @@ BOOL WINAPI hkClipCursor(const RECT* lpRect) {
     return oClipCursor ? oClipCursor(lpRect) : FALSE;
 }
 
+// Hook CPad::UpdateMouse (0x53F3C0) so GTA SA stops reading mouse/spinning camera while menu is open
+static void __fastcall hkUpdateMouse(void* self, void* /*edx*/) {
+    if (g_showMenu) {
+        ClearGameMouseState();
+        return;
+    }
+    if (oUpdateMouse) {
+        oUpdateMouse(self);
+    }
+}
+
 bool __cdecl hkProcessLineOfSight(
     const void* origin, const void* target, void* outColPoint, void*& outEntity,
     bool buildings, bool vehicles, bool peds, bool objects, bool dummies,
@@ -1167,6 +1189,10 @@ static DWORD WINAPI InitThread(LPVOID) {
         oProcessColModelsHook = safetyhook::create_inline(reinterpret_cast<void*>(PROCESS_COL_MODELS_ADDR), reinterpret_cast<void*>(hkProcessColModels));
         oProcessColModels = reinterpret_cast<ProcessColModels_t>(oProcessColModelsHook.original<void*>());
 
+        oUpdateMouseHook = safetyhook::create_inline(reinterpret_cast<void*>(UPDATE_MOUSE_ADDR), reinterpret_cast<void*>(hkUpdateMouse));
+        oUpdateMouse = reinterpret_cast<UpdateMouse_t>(oUpdateMouseHook.original<void*>());
+        LogMessage(oUpdateMouse ? "UpdateMouse hooked (camera lock ready)" : "UpdateMouse hook FAILED", true);
+
         LogMessage("All hooks installed successfully", true);
     } else {
         LogMessageF("CRITICAL: kiero::init failed with status %d", static_cast<int>(kieroStatus));
@@ -1216,6 +1242,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             oWndProc = nullptr;
         }
 
+        oUpdateMouseHook.reset();
         oProcessColModelsHook.reset();
         oProcessLineOfSightHook.reset();
         oClipCursorHook.reset();
