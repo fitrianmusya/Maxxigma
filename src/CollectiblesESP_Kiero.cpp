@@ -10,6 +10,8 @@
 #include "imgui.h"
 #include "imgui_impl_dx9.h"
 #include "imgui_impl_win32.h"
+#include <setjmp.h>
+#include <signal.h>
 
 // D3D9 function typedef
 typedef HRESULT(__stdcall* EndScene)(LPDIRECT3DDEVICE9);
@@ -41,6 +43,7 @@ HRESULT APIENTRY hkDrawIndexedPrimitive(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT
 HRESULT APIENTRY hkDrawPrimitive(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
 bool IsCollectibleCollected(int type, int index);
 int GetCollectedCount(int type);
+void RenderNPCs();
 void ToggleModMenu();
 
 // D3D9 objects
@@ -66,6 +69,8 @@ static bool horseshoesEnabled = false;
 static bool sprayTagsEnabled = false;
 static bool oystersEnabled = false;
 static bool snapshotsEnabled = false;
+static bool npcEspEnabled = false;
+static bool npcSkeletonEnabled = false;
 static bool wallhackEnabled = false;
 static bool noclipEnabled = false;
 static bool bulletPenetrationEnabled = false;
@@ -142,8 +147,159 @@ bool WorldToScreen(float worldX, float worldY, float worldZ, float& screenX, flo
     screenY = screen.y;
     return true;
 }
+
+void DrawLine(float x1, float y1, float x2, float y2, D3DCOLOR color);
+void DrawTextESP(const char* text, int x, int y, D3DCOLOR color);
+
+// NPC / Ped support
+struct CPool {
+    void* objects;
+    unsigned char* flags;
+    int size;
+    int count;
+};
+
+// GTA SA CPed::GetBonePosition (thiscall)
+typedef void (__thiscall* GetBonePosition_t)(void*, RwV3d*, int, bool);
+static GetBonePosition_t pGetBonePosition = (GetBonePosition_t)0x5E4280;
+
+// Bone ids (approximate GTA SA ped bone indices)
+static const int BONE_ROOT = 0;
+static const int BONE_PELVIS = 1;
+static const int BONE_SPINE = 2;
+static const int BONE_SPINE1 = 3;
+static const int BONE_NECK = 4;
+static const int BONE_HEAD = 5;
+static const int BONE_L_CLAVICLE = 6;
+static const int BONE_L_UPPERARM = 7;
+static const int BONE_L_FOREARM = 8;
+static const int BONE_L_HAND = 9;
+static const int BONE_R_CLAVICLE = 10;
+static const int BONE_R_UPPERARM = 11;
+static const int BONE_R_FOREARM = 12;
+static const int BONE_R_HAND = 13;
+static const int BONE_L_THIGH = 14;
+static const int BONE_L_CALF = 15;
+static const int BONE_L_FOOT = 16;
+static const int BONE_R_THIGH = 17;
+static const int BONE_R_CALF = 18;
+static const int BONE_R_FOOT = 19;
+
+// Skeleton bone connections
+static const int bonePairs[][2] = {
+    {BONE_HEAD, BONE_NECK},
+    {BONE_NECK, BONE_SPINE1},
+    {BONE_SPINE1, BONE_SPINE},
+    {BONE_SPINE, BONE_PELVIS},
+    {BONE_PELVIS, BONE_ROOT},
+    {BONE_NECK, BONE_L_CLAVICLE},
+    {BONE_L_CLAVICLE, BONE_L_UPPERARM},
+    {BONE_L_UPPERARM, BONE_L_FOREARM},
+    {BONE_L_FOREARM, BONE_L_HAND},
+    {BONE_NECK, BONE_R_CLAVICLE},
+    {BONE_R_CLAVICLE, BONE_R_UPPERARM},
+    {BONE_R_UPPERARM, BONE_R_FOREARM},
+    {BONE_R_FOREARM, BONE_R_HAND},
+    {BONE_PELVIS, BONE_L_THIGH},
+    {BONE_L_THIGH, BONE_L_CALF},
+    {BONE_L_CALF, BONE_L_FOOT},
+    {BONE_PELVIS, BONE_R_THIGH},
+    {BONE_R_THIGH, BONE_R_CALF},
+    {BONE_R_CALF, BONE_R_FOOT},
+};
+
+bool GetPedBoneWorld(int ped, int boneId, float& x, float& y, float& z) {
+    if (!ped || IsBadReadPtr((void*)ped, 4)) return false;
+    static jmp_buf jb;
+    auto handler = [](int){ longjmp(jb, 1); };
+    signal(SIGSEGV, handler);
+    RwV3d out = {0,0,0};
+    if (setjmp(jb) == 0) {
+        pGetBonePosition((void*)ped, &out, boneId, false);
+    } else {
+        signal(SIGSEGV, SIG_DFL);
+        return false;
+    }
+    signal(SIGSEGV, SIG_DFL);
+    if (out.x == 0 && out.y == 0 && out.z == 0) return false;
+    x = out.x; y = out.y; z = out.z;
+    return true;
+}
+
+void RenderNPCs() {
+    if (!npcEspEnabled) return;
+    if (!g_pFont || !g_pLine) return;
+
+    static jmp_buf rjb;
+    auto rhandler = [](int){ longjmp(rjb, 1); };
+    signal(SIGSEGV, rhandler);
+    if (setjmp(rjb) != 0) {
+        signal(SIGSEGV, SIG_DFL);
+        return;
+    }
+
+    float playerX, playerY, playerZ;
+    if (!GetPlayerPosition(playerX, playerY, playerZ)) return;
+
+    DWORD playerPed = *(DWORD*)0xB6F5F0;
+
+    CPool* pedPool = *(CPool**)0xB74490;
+    if (!pedPool || IsBadReadPtr(pedPool, sizeof(CPool))) return;
+    if (!pedPool->objects || !pedPool->flags) return;
+    if (pedPool->size <= 0 || pedPool->size > 10000) return;
+
+    const float maxDist = 300.0f;
+    int drawn = 0;
+    for (int i = 0; i < pedPool->size; i++) {
+        if (pedPool->flags[i] == 0) continue;
+        void* ped = (void*)((char*)pedPool->objects + i * 0x7C0);
+        if (!ped || IsBadReadPtr(ped, 4)) continue;
+        if (ped == (void*)playerPed) continue;
+
+        float bx, by, bz;
+        if (!GetPedBoneWorld((int)ped, BONE_ROOT, bx, by, bz)) continue;
+        float dist = Distance3D(playerX, playerY, playerZ, bx, by, bz);
+        if (dist > maxDist) continue;
+
+        // Draw skeleton
+        if (npcSkeletonEnabled) {
+            for (size_t k = 0; k < sizeof(bonePairs)/sizeof(bonePairs[0]); k++) {
+                float x1,y1,z1,x2,y2,z2;
+                if (!GetPedBoneWorld((int)ped, bonePairs[k][0], x1,y1,z1)) continue;
+                if (!GetPedBoneWorld((int)ped, bonePairs[k][1], x2,y2,z2)) continue;
+                float sx1,sy1,sx2,sy2;
+                if (!WorldToScreen(x1,y1,z1,sx1,sy1)) continue;
+                if (!WorldToScreen(x2,y2,z2,sx2,sy2)) continue;
+                DrawLine(sx1, sy1, sx2, sy2, D3DCOLOR_ARGB(255, 0, 255, 0));
+            }
+        }
+
+        // Draw label at head/root
+        float sx, sy;
+        float hx,hy,hz;
+        if (GetPedBoneWorld((int)ped, BONE_HEAD, hx,hy,hz)) {
+            if (WorldToScreen(hx,hy,hz, sx, sy)) {
+                char text[64];
+                sprintf(text, "NPC\n%.1fm", dist);
+                DrawTextESP(text, (int)sx, (int)sy, D3DCOLOR_ARGB(255, 255, 80, 80));
+                drawn++;
+            }
+        } else if (WorldToScreen(bx,by,bz, sx, sy)) {
+            char text[64];
+            sprintf(text, "NPC\n%.1fm", dist);
+            DrawTextESP(text, (int)sx, (int)sy, D3DCOLOR_ARGB(255, 255, 80, 80));
+            drawn++;
+        }
+    }
+
+    if (drawn > 0) {
+        char ct[64];
+        sprintf(ct, "NPCs: %d", drawn);
+        DrawTextESP(ct, 10, 50, D3DCOLOR_ARGB(255, 255, 80, 80));
+    }
+}
 // Draw text
-void DrawText(const char* text, int x, int y, D3DCOLOR color) {
+void DrawTextESP(const char* text, int x, int y, D3DCOLOR color) {
     if (!g_pFont) return;
     
     RECT rect = {x, y, x + 500, y + 100};
@@ -190,7 +346,7 @@ void RenderESP() {
         GetCollectedCount(0),
         GetCollectedCount(2),
         GetCollectedCount(3));
-    DrawText(statusText, 10, 10, D3DCOLOR_ARGB(255, 0, 255, 0));
+    DrawTextESP(statusText, 10, 10, D3DCOLOR_ARGB(255, 0, 255, 0));
     
     // Draw collectibles
     int drawnCount = 0;
@@ -232,7 +388,7 @@ void RenderESP() {
             // Draw text
             char text[128];
             sprintf(text, "%s\n%.1fm", col.name.c_str(), dist);
-            DrawText(text, (int)screenX, (int)screenY, color);
+            DrawTextESP(text, (int)screenX, (int)screenY, color);
             
             drawnCount++;
         }
@@ -242,7 +398,7 @@ void RenderESP() {
     if (drawnCount > 0) {
         char countText[64];
         sprintf(countText, "Nearby: %d", drawnCount);
-        DrawText(countText, 10, 30, D3DCOLOR_ARGB(255, 255, 255, 0));
+        DrawTextESP(countText, 10, 30, D3DCOLOR_ARGB(255, 255, 255, 0));
     }
 }
 
@@ -391,6 +547,7 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
 
     if (g_pFont && g_pLine) {
         RenderESP();
+        RenderNPCs();
     }
 
     if (imguiInitialized && showMenu) {
@@ -418,6 +575,10 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
                 oystersEnabled = false;
                 snapshotsEnabled = false;
             }
+        }
+        if (ImGui::CollapsingHeader("NPC")) {
+            ImGui::Checkbox("NPC ESP", &npcEspEnabled);
+            ImGui::Checkbox("NPC Skeleton", &npcSkeletonEnabled);
         }
         if (ImGui::CollapsingHeader("Cheats")) {
             ImGui::Text("Type cheat codes in-game:");
@@ -485,6 +646,16 @@ void ProcessCheat(const char* cheat) {
         sprintf(msg, "Snapshots: %s", snapshotsEnabled ? "ON" : "OFF");
         LogMessage(msg);
     }
+    else if (strcmp(cheat, "ESPNPC") == 0) {
+        npcEspEnabled = !npcEspEnabled;
+        sprintf(msg, "NPC ESP: %s", npcEspEnabled ? "ON" : "OFF");
+        LogMessage(msg);
+    }
+    else if (strcmp(cheat, "ESPSKEL") == 0) {
+        npcSkeletonEnabled = !npcSkeletonEnabled;
+        sprintf(msg, "NPC Skeleton: %s", npcSkeletonEnabled ? "ON" : "OFF");
+        LogMessage(msg);
+    }
     else if (strcmp(cheat, "ESPALL") == 0) {
         espEnabled = true;
         horseshoesEnabled = true;
@@ -509,7 +680,7 @@ void CheckCheats() {
     for (auto& ch : upper) ch = toupper(ch);
     
     const char* cheats[] = { 
-        "DRAW", "ESPHORSE", "ESPSPRAY", "ESPOYSTER", "ESPSNAP", "ESPALL", "ESPOFF", 
+        "DRAW", "ESPHORSE", "ESPSPRAY", "ESPOYSTER", "ESPSNAP", "ESPALL", "ESPOFF", "ESPNPC", "ESPSKEL",
         NULL 
     };
     
