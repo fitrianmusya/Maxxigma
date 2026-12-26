@@ -351,13 +351,7 @@ void RenderNPCs() {
     if (!npcEspEnabled) return;
     if (!g_pFont || !g_pLine) return;
 
-    static jmp_buf rjb;
-    auto rhandler = [](int){ longjmp(rjb, 1); };
-    signal(SIGSEGV, rhandler);
-    if (setjmp(rjb) != 0) {
-        signal(SIGSEGV, SIG_DFL);
-        return;
-    }
+    LogMessage("RenderNPCs: start");
 
     float playerX, playerY, playerZ;
     if (!GetPlayerPosition(playerX, playerY, playerZ)) return;
@@ -369,43 +363,36 @@ void RenderNPCs() {
     if (!pedPool->objects || !pedPool->flags) return;
     if (pedPool->size <= 0 || pedPool->size > 10000) return;
 
+    LogMessageF("RenderNPCs: pool size=%d, objects=%p, flags=%p", pedPool->size, pedPool->objects, pedPool->flags);
+
     const float maxDist = 300.0f;
     int drawn = 0;
+    int validPos = 0;
+    int inRange = 0;
     for (int i = 0; i < pedPool->size; i++) {
-        if (pedPool->flags[i] == 0) continue;
-        void* ped = (void*)((char*)pedPool->objects + i * 0x7C0);
+        if (pedPool->flags[i] & 0x80) continue;
+        void* ped = (void*)((char*)pedPool->objects + i * 0x7C4);
         if (!ped || IsBadReadPtr(ped, 4)) continue;
         if (ped == (void*)playerPed) continue;
 
+        void* mat = *(void**)((char*)ped + 0x14);
         float bx, by, bz;
-        if (!GetPedBoneWorld((int)ped, BONE_ROOT, bx, by, bz)) continue;
+        if (mat && !IsBadReadPtr(mat, 0x3C)) {
+            float* ppos = (float*)((char*)mat + 0x30);
+            bx = ppos[0]; by = ppos[1]; bz = ppos[2];
+        } else {
+            float* ppos = (float*)((char*)ped + 0x4);
+            bx = ppos[0]; by = ppos[1]; bz = ppos[2];
+        }
         float dist = Distance3D(playerX, playerY, playerZ, bx, by, bz);
+        validPos++;
+        if (dist <= maxDist) inRange++;
+
         if (dist > maxDist) continue;
 
-        // Draw skeleton
-        if (npcSkeletonEnabled) {
-            for (size_t k = 0; k < sizeof(bonePairs)/sizeof(bonePairs[0]); k++) {
-                float x1,y1,z1,x2,y2,z2;
-                if (!GetPedBoneWorld((int)ped, bonePairs[k][0], x1,y1,z1)) continue;
-                if (!GetPedBoneWorld((int)ped, bonePairs[k][1], x2,y2,z2)) continue;
-                float sx1,sy1,sx2,sy2;
-                if (!WorldToScreen(x1,y1,z1,sx1,sy1)) continue;
-                if (!WorldToScreen(x2,y2,z2,sx2,sy2)) continue;
-                DrawLine(sx1, sy1, sx2, sy2, D3DCOLOR_ARGB(255, 0, 255, 0));
-            }
-        }
-
-        // Draw label at head/root
+        // Draw label
         float sx, sy;
-        float hx,hy,hz;
-        if (GetPedBoneWorld((int)ped, BONE_HEAD, hx,hy,hz)) {
-            if (WorldToScreen(hx,hy,hz, sx, sy)) {
-                char text[64];
-                sprintf(text, "NPC\n%.1fm", dist);
-                DrawTextESP(text, (int)sx, (int)sy, D3DCOLOR_ARGB(255, 255, 80, 80));
-                drawn++;
-            }
-        } else if (WorldToScreen(bx,by,bz, sx, sy)) {
+        if (WorldToScreen(bx, by, bz, sx, sy)) {
             char text[64];
             sprintf(text, "NPC\n%.1fm", dist);
             DrawTextESP(text, (int)sx, (int)sy, D3DCOLOR_ARGB(255, 255, 80, 80));
@@ -418,6 +405,7 @@ void RenderNPCs() {
         sprintf(ct, "NPCs: %d", drawn);
         DrawTextESP(ct, 10, 50, D3DCOLOR_ARGB(255, 255, 80, 80));
     }
+    LogMessageF("RenderNPCs: drawn=%d validPos=%d inRange=%d", drawn, validPos, inRange);
 }
 // Draw text
 void DrawTextESP(const char* text, int x, int y, D3DCOLOR color) {
