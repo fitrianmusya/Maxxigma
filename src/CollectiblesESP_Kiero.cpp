@@ -41,6 +41,7 @@ HRESULT APIENTRY hkDrawIndexedPrimitive(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT
 HRESULT APIENTRY hkDrawPrimitive(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
 bool IsCollectibleCollected(int type, int index);
 int GetCollectedCount(int type);
+void ToggleModMenu();
 
 // D3D9 objects
 static LPDIRECT3DDEVICE9 g_pd3dDevice = NULL;
@@ -315,6 +316,17 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         }
     }
 
+    // Poll hotkey every frame (reliable fallback)
+    static bool hotkeyPrev = false;
+    bool hotkeyNow = (GetAsyncKeyState('B') & 0x8000) &&
+                     (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+                     (GetAsyncKeyState(VK_SHIFT) & 0x8000);
+    if (hotkeyNow && !hotkeyPrev) {
+        LogMessage("Hotkey polled");
+        ToggleModMenu();
+    }
+    hotkeyPrev = hotkeyNow;
+
     // Keep mouse free while menu is open (override game's per-frame clip)
     if (showMenu) {
         if (oClipCursor) oClipCursor(NULL); else ClipCursor(NULL);
@@ -514,11 +526,6 @@ void ToggleModMenu() {
         g_savedTimeScale = *(float*)TIME_SCALE_ADDR;
         if (g_savedTimeScale == 0.0f) g_savedTimeScale = 1.0f;
         *(float*)TIME_SCALE_ADDR = 0.0f;
-        g_menuFrozen = true;
-        // Release mouse capture/clip so ImGui can be interacted with
-        if (oClipCursor) oClipCursor(NULL); else ClipCursor(NULL);
-        while (ShowCursor(TRUE) < 0) {}
-        SetCursor(LoadCursor(NULL, IDC_ARROW));
         if (imguiInitialized) {
             ImGuiIO& io = ImGui::GetIO();
             io.MouseDrawCursor = true;
@@ -526,8 +533,6 @@ void ToggleModMenu() {
         LogMessage("Mod menu opened (game frozen)");
     } else {
         *(float*)TIME_SCALE_ADDR = g_savedTimeScale;
-        g_menuFrozen = false;
-        while (ShowCursor(FALSE) >= 0) {}
         if (imguiInitialized) {
             ImGuiIO& io = ImGui::GetIO();
             io.MouseDrawCursor = false;
@@ -732,8 +737,22 @@ DWORD WINAPI InitThread(LPVOID param) {
             LogMessage("Failed to install keyboard hook");
         }
 
-        // SetCursorPos/ClipCursor hooks disabled for stability
-        LogMessage("SetCursorPos/ClipCursor hooks skipped (stability)");
+        // Hook SetCursorPos and ClipCursor to keep mouse free for the overlay
+        HMODULE user32 = GetModuleHandleA("user32.dll");
+        if (user32) {
+            void* scp = (void*)GetProcAddress(user32, "SetCursorPos");
+            void* cc = (void*)GetProcAddress(user32, "ClipCursor");
+            if (scp) {
+                oSetCursorPosHook = safetyhook::create_inline(scp, (void*)hkSetCursorPos);
+                oSetCursorPos = (SetCursorPos_t)oSetCursorPosHook.original<void*>();
+                LogMessage("SetCursorPos hooked");
+            }
+            if (cc) {
+                oClipCursorHook = safetyhook::create_inline(cc, (void*)hkClipCursor);
+                oClipCursor = (ClipCursor_t)oClipCursorHook.original<void*>();
+                LogMessage("ClipCursor hooked");
+            }
+        }
 
         // Hook ProcessLineOfSight (0x56BA00) for bullet penetration
         void* pls = (void*)0x56BA00;
