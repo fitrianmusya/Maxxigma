@@ -15,6 +15,14 @@
 typedef HRESULT(__stdcall* EndScene)(LPDIRECT3DDEVICE9);
 static EndScene oEndScene = NULL;
 static safetyhook::InlineHook oEndSceneHook;
+
+typedef BOOL (WINAPI* SetCursorPos_t)(int, int);
+static SetCursorPos_t oSetCursorPos = NULL;
+static safetyhook::InlineHook oSetCursorPosHook;
+
+typedef BOOL (WINAPI* ClipCursor_t)(const RECT*);
+static ClipCursor_t oClipCursor = NULL;
+static safetyhook::InlineHook oClipCursorHook;
 bool IsCollectibleCollected(int type, int index);
 int GetCollectedCount(int type);
 
@@ -22,6 +30,10 @@ int GetCollectedCount(int type);
 static LPDIRECT3DDEVICE9 g_pd3dDevice = NULL;
 static ID3DXFont* g_pFont = NULL;
 static ID3DXLine* g_pLine = NULL;
+static LPDIRECT3DTEXTURE9 g_pBlurTex = NULL;
+static LPD3DXSPRITE g_pSprite = NULL;
+static int g_blurW = 0;
+static int g_blurH = 0;
 static bool showMenu = false;
 #define TIME_SCALE_ADDR 0xB7CB64
 static float g_screenWidth = 640.0f;
@@ -39,6 +51,7 @@ static bool oystersEnabled = false;
 static bool snapshotsEnabled = false;
 static HHOOK keyboardHook = NULL;
 static float g_savedTimeScale = 1.0f;
+static bool g_menuFrozen = false;
 
 // Log function
 void LogMessage(const char* msg) {
@@ -222,6 +235,7 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
             "Arial", &g_pFont);
 
         D3DXCreateLine(pDevice, &g_pLine);
+        D3DXCreateSprite(pDevice, &g_pSprite);
 
         LogMessage("D3D9 resources initialized");
     }
@@ -230,7 +244,7 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
-        io.MouseDrawCursor = true;
+        io.MouseDrawCursor = false;
         (void)io;
         ImGui::StyleColorsDark();
         ImGui_ImplWin32_Init(g_hWnd);
@@ -253,11 +267,58 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         }
     }
 
+    // Keep mouse free while menu is open (override game's per-frame clip)
+    if (showMenu) {
+        if (oClipCursor) oClipCursor(NULL); else ClipCursor(NULL);
+        while (ShowCursor(TRUE) < 0) {}
+        SetCursor(LoadCursor(NULL, IDC_ARROW));
+    }
+
+    // Blur/dim background while mod menu is open
+    if (showMenu && g_pSprite) {
+        // Create (or recreate) blur texture at quarter resolution
+        int bw = (int)(g_screenWidth / 4.0f);
+        int bh = (int)(g_screenHeight / 4.0f);
+        if (bw < 64) bw = 64;
+        if (bh < 64) bh = 64;
+        if (!g_pBlurTex || g_blurW != bw || g_blurH != bh) {
+            if (g_pBlurTex) { g_pBlurTex->Release(); g_pBlurTex = NULL; }
+            D3DXCreateTexture(pDevice, bw, bh, 1, D3DUSAGE_RENDERTARGET,
+                              D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_pBlurTex);
+            g_blurW = bw;
+            g_blurH = bh;
+        }
+        if (g_pBlurTex) {
+            IDirect3DSurface9* pBack = NULL;
+            IDirect3DSurface9* pSurf = NULL;
+            if (SUCCEEDED(pDevice->GetRenderTarget(0, &pBack)) &&
+                SUCCEEDED(g_pBlurTex->GetSurfaceLevel(0, &pSurf))) {
+                pDevice->StretchRect(pBack, NULL, pSurf, NULL, D3DTEXF_LINEAR);
+            }
+            if (pBack) pBack->Release();
+            if (pSurf) pSurf->Release();
+
+            D3DXMATRIX matScale;
+            D3DXMatrixScaling(&matScale, g_screenWidth / (float)bw, g_screenHeight / (float)bh, 1.0f);
+            g_pSprite->SetTransform(&matScale);
+            g_pSprite->Begin(D3DXSPRITE_ALPHABLEND);
+            D3DXVECTOR3 pos(0, 0, 0);
+            g_pSprite->Draw(g_pBlurTex, NULL, NULL, &pos,
+                            D3DCOLOR_ARGB(230, 255, 255, 255));
+            g_pSprite->End();
+            D3DXMATRIX ident;
+            D3DXMatrixIdentity(&ident);
+            g_pSprite->SetTransform(&ident);
+        }
+    }
+
     if (g_pFont && g_pLine) {
         RenderESP();
     }
 
     if (imguiInitialized && showMenu) {
+        ImDrawList* bg = ImGui::GetBackgroundDrawList();
+        bg->AddRectFilled(ImVec2(0, 0), ImVec2(g_screenWidth, g_screenHeight), IM_COL32(0, 0, 0, 120));
         ImGui::Begin("Collectibles ESP Menu", &showMenu, ImGuiWindowFlags_AlwaysAutoResize);
         ImGui::Checkbox("ESP Enabled", &espEnabled);
         ImGui::Separator();
@@ -282,6 +343,15 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
             snapshotsEnabled = false;
         }
         ImGui::End();
+        if (!showMenu && g_menuFrozen) {
+            *(float*)TIME_SCALE_ADDR = g_savedTimeScale;
+            g_menuFrozen = false;
+            if (imguiInitialized) {
+                ImGuiIO& io = ImGui::GetIO();
+                io.MouseDrawCursor = false;
+            }
+            while (ShowCursor(FALSE) >= 0) {}
+        }
     }
 
     if (imguiInitialized) {
@@ -376,6 +446,11 @@ void ToggleModMenu() {
         g_savedTimeScale = *(float*)TIME_SCALE_ADDR;
         if (g_savedTimeScale == 0.0f) g_savedTimeScale = 1.0f;
         *(float*)TIME_SCALE_ADDR = 0.0f;
+        g_menuFrozen = true;
+        // Release mouse capture/clip so ImGui can be interacted with
+        if (oClipCursor) oClipCursor(NULL); else ClipCursor(NULL);
+        while (ShowCursor(TRUE) < 0) {}
+        SetCursor(LoadCursor(NULL, IDC_ARROW));
         if (imguiInitialized) {
             ImGuiIO& io = ImGui::GetIO();
             io.MouseDrawCursor = true;
@@ -383,12 +458,28 @@ void ToggleModMenu() {
         LogMessage("Mod menu opened (game frozen)");
     } else {
         *(float*)TIME_SCALE_ADDR = g_savedTimeScale;
+        g_menuFrozen = false;
+        while (ShowCursor(FALSE) >= 0) {}
         if (imguiInitialized) {
             ImGuiIO& io = ImGui::GetIO();
             io.MouseDrawCursor = false;
         }
         LogMessage("Mod menu closed (game resumed)");
     }
+}
+
+// Hooked SetCursorPos: block while menu is open
+BOOL WINAPI hkSetCursorPos(int x, int y) {
+    if (showMenu) return TRUE;
+    if (oSetCursorPos) return oSetCursorPos(x, y);
+    return FALSE;
+}
+
+// Hooked ClipCursor: block while menu is open
+BOOL WINAPI hkClipCursor(const RECT* lpRect) {
+    if (showMenu) return TRUE;
+    if (oClipCursor) return oClipCursor(lpRect);
+    return FALSE;
 }
 
 // Keyboard hook
@@ -430,8 +521,25 @@ LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
 // WndProc hook
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    if (imguiInitialized && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam))
-        return TRUE;
+    if (imguiInitialized) {
+        ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
+    }
+    // While menu is open, capture all input for the overlay and block the game
+    if (showMenu) {
+        switch (msg) {
+            case WM_MOUSEMOVE:
+            case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+            case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
+            case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
+            case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+            case WM_KEYDOWN: case WM_KEYUP:
+            case WM_SYSKEYDOWN: case WM_SYSKEYUP:
+                if (msg == WM_KEYDOWN && wParam == VK_INSERT) {
+                    ToggleModMenu();
+                }
+                return 0;
+        }
+    }
     if (msg == WM_KEYDOWN && wParam == VK_INSERT) {
         ToggleModMenu();
         return 0;
@@ -496,9 +604,25 @@ DWORD WINAPI InitThread(LPVOID param) {
         
         if (keyboardHook) {
             LogMessage("Keyboard hook installed");
-            
         } else {
             LogMessage("Failed to install keyboard hook");
+        }
+
+        // Hook SetCursorPos and ClipCursor to keep mouse free for the overlay
+        HMODULE user32 = GetModuleHandleA("user32.dll");
+        if (user32) {
+            void* scp = (void*)GetProcAddress(user32, "SetCursorPos");
+            void* cc = (void*)GetProcAddress(user32, "ClipCursor");
+            if (scp) {
+                oSetCursorPosHook = safetyhook::create_inline(scp, (void*)hkSetCursorPos);
+                oSetCursorPos = (SetCursorPos_t)oSetCursorPosHook.original<void*>();
+                LogMessage("SetCursorPos hooked");
+            }
+            if (cc) {
+                oClipCursorHook = safetyhook::create_inline(cc, (void*)hkClipCursor);
+                oClipCursor = (ClipCursor_t)oClipCursorHook.original<void*>();
+                LogMessage("ClipCursor hooked");
+            }
         }
     } else {
         LogMessage("Failed to initialize Kiero!");
