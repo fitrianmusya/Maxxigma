@@ -1,0 +1,548 @@
+// Collectibles ESP with Kiero D3D9 Hook
+#include <windows.h>
+#include <d3d9.h>
+#include <d3dx9.h>
+#include <string>
+#include <cmath>
+#include "kiero.h"
+#include "CollectiblesData.h"
+#include "safetyhook.hpp"
+#include "imgui.h"
+#include "imgui_impl_dx9.h"
+#include "imgui_impl_win32.h"
+
+// D3D9 function typedef
+typedef HRESULT(__stdcall* EndScene)(LPDIRECT3DDEVICE9);
+static EndScene oEndScene = NULL;
+static safetyhook::InlineHook oEndSceneHook;
+bool IsCollectibleCollected(int type, int index);
+
+// D3D9 objects
+static LPDIRECT3DDEVICE9 g_pd3dDevice = NULL;
+static ID3DXFont* g_pFont = NULL;
+static ID3DXLine* g_pLine = NULL;
+static bool showMenu = true;
+static HWND g_hWnd = NULL;
+static WNDPROC oWndProc = NULL;
+static bool imguiInitialized = false;
+
+// Cheat state
+static std::string cheatBuffer;
+static bool espEnabled = false;
+static bool horseshoesEnabled = false;
+static bool sprayTagsEnabled = false;
+static bool oystersEnabled = false;
+static bool snapshotsEnabled = false;
+static HHOOK keyboardHook = NULL;
+
+// Log function
+void LogMessage(const char* msg) {
+    FILE* f = fopen("CollectiblesESP_Kiero.log", "a");
+    if (f) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        fprintf(f, "[%02d:%02d:%02d] %s\n", st.wHour, st.wMinute, st.wSecond, msg);
+        fclose(f);
+    }
+}
+
+// Collectible structure
+// Collectible structure
+struct Collectible {
+    float x, y, z;
+    const char* name;
+    int type; // 0=horseshoe, 1=spray, 2=oyster, 3=snapshot
+};
+
+// Sample collectibles (first 10 of each type for testing)
+static std::vector<Collectible> collectibles;
+// GTA SA Memory addresses
+#define PLAYER_X_ADDR 0xB6F2E4
+#define PLAYER_Y_ADDR 0xB6F2E8
+#define PLAYER_Z_ADDR 0xB6F2EC
+#define HORSESHOE_COUNT_ADDR 0xA4A708
+#define HORSESHOE_FLAGS_ADDR 0xA4A6F0
+#define SPRAY_TAG_COUNT_ADDR 0xA4A6F8
+#define SPRAY_TAG_FLAGS_ADDR 0xA4A6E0
+#define OYSTER_COUNT_ADDR 0xA4A718
+#define OYSTER_FLAGS_ADDR 0xA4A700
+#define SNAPSHOT_COUNT_ADDR 0xA4A728
+#define SNAPSHOT_FLAGS_ADDR 0xA4A710
+
+// Get player position
+bool GetPlayerPosition(float& x, float& y, float& z) {
+    x = *(float*)PLAYER_X_ADDR;
+    y = *(float*)PLAYER_Y_ADDR;
+    z = *(float*)PLAYER_Z_ADDR;
+    return true;
+}
+
+// Calculate distance
+float Distance3D(float x1, float y1, float z1, float x2, float y2, float z2) {
+    float dx = x2 - x1;
+    float dy = y2 - y1;
+    float dz = z2 - z1;
+    return sqrtf(dx*dx + dy*dy + dz*dz);
+}
+
+// WorldToScreen using GTA SA CSprite::CalcScreenCoors
+struct RwV3d { float x, y, z; };
+typedef bool (__cdecl *CalcScreenCoors_t)(const RwV3d&, RwV3d*, float*, float*, bool, bool);
+static CalcScreenCoors_t pCalcScreenCoors = (CalcScreenCoors_t)0x70CE30;
+
+bool WorldToScreen(float worldX, float worldY, float worldZ, float& screenX, float& screenY) {
+    RwV3d pos = { worldX, worldY, worldZ };
+    RwV3d screen;
+    float w, h;
+    if (!pCalcScreenCoors(pos, &screen, &w, &h, true, true)) {
+        return false;
+    }
+    if (screen.z < 1.0f) {
+        return false;
+    }
+    screenX = screen.x;
+    screenY = screen.y;
+    return true;
+}
+// Draw text
+void DrawText(const char* text, int x, int y, D3DCOLOR color) {
+    if (!g_pFont) return;
+    
+    RECT rect = {x, y, x + 500, y + 100};
+    
+    // Draw shadow
+    RECT shadowRect = {x + 1, y + 1, x + 501, y + 101};
+    g_pFont->DrawTextA(NULL, text, -1, &shadowRect, DT_NOCLIP, D3DCOLOR_ARGB(255, 0, 0, 0));
+    
+    // Draw text
+    g_pFont->DrawTextA(NULL, text, -1, &rect, DT_NOCLIP, color);
+}
+
+// Draw line
+void DrawLine(float x1, float y1, float x2, float y2, D3DCOLOR color) {
+    if (!g_pLine) return;
+    
+    D3DXVECTOR2 vertices[2];
+    vertices[0] = D3DXVECTOR2(x1, y1);
+    vertices[1] = D3DXVECTOR2(x2, y2);
+    
+    g_pLine->SetWidth(2.0f);
+    g_pLine->Begin();
+    g_pLine->Draw(vertices, 2, color);
+    g_pLine->End();
+}
+
+// Render ESP
+void RenderESP() {
+    if (!espEnabled) return;
+    
+    float playerX, playerY, playerZ;
+    if (!GetPlayerPosition(playerX, playerY, playerZ)) {
+        return;
+    }
+    
+    // Draw status
+    char statusText[256];
+    sprintf(statusText, "ESP: ON | H:%s S:%s O:%s P:%s | Tags:%d/100 HS:%d/50 Oy:%d/50 Sn:%d/50",
+        horseshoesEnabled ? "Y" : "N",
+        sprayTagsEnabled ? "Y" : "N",
+        oystersEnabled ? "Y" : "N",
+        snapshotsEnabled ? "Y" : "N",
+        *(int*)0xA9AD74,
+        *(int*)0xB791E4,
+        *(int*)0xB791EC,
+        *(int*)0xB790B8);
+    DrawText(statusText, 10, 10, D3DCOLOR_ARGB(255, 0, 255, 0));
+    
+    // Draw collectibles
+    int drawnCount = 0;
+    int idx = 0;
+    for (const auto& col : collectibles) {
+        int colIndex = idx++;
+        // Check if this type is enabled
+        bool shouldDraw = false;
+        if (col.type == 0 && horseshoesEnabled) shouldDraw = true;
+        if (col.type == 1 && sprayTagsEnabled) shouldDraw = true;
+        if (col.type == 2 && oystersEnabled) shouldDraw = true;
+        if (col.type == 3 && snapshotsEnabled) shouldDraw = true;
+        
+        if (!shouldDraw) continue;
+        // Skip if already collected
+        if (IsCollectibleCollected(col.type, colIndex)) continue;
+        
+        // Calculate distance
+        float dist = Distance3D(playerX, playerY, playerZ, col.x, col.y, col.z);
+        
+        // Only show nearby (within 100 units)
+        if (dist > 500.0f) continue;
+        
+        // Convert to screen space
+        float screenX, screenY;
+        if (WorldToScreen(col.x, col.y, col.z, screenX, screenY)) {
+            // Choose color based on type
+            D3DCOLOR color;
+            switch (col.type) {
+                case 0: color = D3DCOLOR_ARGB(255, 255, 215, 0); break; // Gold for horseshoes
+                case 1: color = D3DCOLOR_ARGB(255, 255, 0, 255); break; // Magenta for spray tags
+                case 2: color = D3DCOLOR_ARGB(255, 0, 191, 255); break; // Deep sky blue for oysters
+                case 3: color = D3DCOLOR_ARGB(255, 0, 255, 0); break; // Green for snapshots
+                default: color = D3DCOLOR_ARGB(255, 255, 255, 255);
+            }
+            
+            // Draw line from center to collectible
+            DrawLine(320.0f, 240.0f, screenX, screenY, color);
+            
+            // Draw text
+            char text[128];
+            sprintf(text, "%s\n%.1fm", col.name, dist);
+            DrawText(text, (int)screenX, (int)screenY, color);
+            
+            drawnCount++;
+        }
+    }
+    
+    // Draw count
+    if (drawnCount > 0) {
+        char countText[64];
+        sprintf(countText, "Nearby: %d", drawnCount);
+        DrawText(countText, 10, 30, D3DCOLOR_ARGB(255, 255, 255, 0));
+    }
+}
+
+// Hooked EndScene
+HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
+    if (!g_pd3dDevice) {
+        g_pd3dDevice = pDevice;
+
+        D3DXCreateFontA(pDevice, 16, 0, FW_BOLD, 1, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+            "Arial", &g_pFont);
+
+        D3DXCreateLine(pDevice, &g_pLine);
+
+        LogMessage("D3D9 resources initialized");
+    }
+
+    if (!imguiInitialized && g_hWnd) {
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.MouseDrawCursor = true;
+        (void)io;
+        ImGui::StyleColorsDark();
+        ImGui_ImplWin32_Init(g_hWnd);
+        ImGui_ImplDX9_Init(pDevice);
+        imguiInitialized = true;
+        LogMessage("ImGui initialized");
+    }
+
+    if (imguiInitialized) {
+        ImGui_ImplDX9_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
+    }
+
+    if (g_pFont && g_pLine) {
+        RenderESP();
+    }
+
+    if (imguiInitialized && showMenu) {
+        ImGui::Begin("Collectibles ESP Menu", &showMenu, ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::Checkbox("ESP Enabled", &espEnabled);
+        ImGui::Separator();
+        ImGui::Checkbox("Horseshoes", &horseshoesEnabled);
+        ImGui::Checkbox("Spray Tags", &sprayTagsEnabled);
+        ImGui::Checkbox("Oysters", &oystersEnabled);
+        ImGui::Checkbox("Snapshots", &snapshotsEnabled);
+        ImGui::Separator();
+        if (ImGui::Button("Enable All")) {
+            espEnabled = true;
+            horseshoesEnabled = true;
+            sprayTagsEnabled = true;
+            oystersEnabled = true;
+            snapshotsEnabled = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Disable All")) {
+            espEnabled = false;
+            horseshoesEnabled = false;
+            sprayTagsEnabled = false;
+            oystersEnabled = false;
+            snapshotsEnabled = false;
+        }
+        ImGui::End();
+    }
+
+    if (imguiInitialized) {
+        ImGui::EndFrame();
+        ImGui::Render();
+        ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
+    }
+
+    return oEndScene(pDevice);
+}
+
+// Process cheat codes
+void ProcessCheat(const char* cheat) {
+    char msg[512];
+    sprintf(msg, "Cheat detected: %s", cheat);
+    LogMessage(msg);
+    
+    if (strcmp(cheat, "DRAW") == 0) {
+        espEnabled = !espEnabled;
+        sprintf(msg, "ESP: %s", espEnabled ? "ON" : "OFF");
+        LogMessage(msg);
+    }
+    else if (strcmp(cheat, "ESPHORSE") == 0) {
+        espEnabled = true;
+        horseshoesEnabled = !horseshoesEnabled;
+        sprintf(msg, "Horseshoes: %s", horseshoesEnabled ? "ON" : "OFF");
+        LogMessage(msg);
+    }
+    else if (strcmp(cheat, "ESPSPRAY") == 0) {
+        espEnabled = true;
+        sprayTagsEnabled = !sprayTagsEnabled;
+        sprintf(msg, "Spray Tags: %s", sprayTagsEnabled ? "ON" : "OFF");
+        LogMessage(msg);
+    }
+    else if (strcmp(cheat, "ESPOYSTER") == 0) {
+        espEnabled = true;
+        oystersEnabled = !oystersEnabled;
+        sprintf(msg, "Oysters: %s", oystersEnabled ? "ON" : "OFF");
+        LogMessage(msg);
+    }
+    else if (strcmp(cheat, "ESPSNAP") == 0) {
+        espEnabled = true;
+        snapshotsEnabled = !snapshotsEnabled;
+        sprintf(msg, "Snapshots: %s", snapshotsEnabled ? "ON" : "OFF");
+        LogMessage(msg);
+    }
+    else if (strcmp(cheat, "ESPALL") == 0) {
+        espEnabled = true;
+        horseshoesEnabled = true;
+        sprayTagsEnabled = true;
+        oystersEnabled = true;
+        snapshotsEnabled = true;
+        LogMessage("All ESP: ON");
+    }
+    else if (strcmp(cheat, "ESPOFF") == 0) {
+        espEnabled = false;
+        horseshoesEnabled = false;
+        sprayTagsEnabled = false;
+        oystersEnabled = false;
+        snapshotsEnabled = false;
+        LogMessage("All ESP: OFF");
+    }
+}
+
+// Check for cheats in buffer
+void CheckCheats() {
+    std::string upper = cheatBuffer;
+    for (auto& ch : upper) ch = toupper(ch);
+    
+    const char* cheats[] = { 
+        "DRAW", "ESPHORSE", "ESPSPRAY", "ESPOYSTER", "ESPSNAP", "ESPALL", "ESPOFF", 
+        NULL 
+    };
+    
+    for (int i = 0; cheats[i] != NULL; i++) {
+        size_t len = strlen(cheats[i]);
+        if (upper.length() >= len) {
+            std::string last = upper.substr(upper.length() - len);
+            if (last == cheats[i]) {
+                ProcessCheat(cheats[i]);
+                cheatBuffer.clear();
+                return;
+            }
+        }
+    }
+}
+
+// Keyboard hook
+LRESULT CALLBACK KeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && wParam == WM_KEYDOWN) {
+        KBDLLHOOKSTRUCT* kbd = (KBDLLHOOKSTRUCT*)lParam;
+        
+        BYTE keyState[256] = {0};
+        GetKeyboardState(keyState);
+        
+        char buffer[2] = {0};
+        int result = ToAscii(kbd->vkCode, kbd->scanCode, keyState, (LPWORD)buffer, 0);
+        
+        if (result == 1) {
+            char c = buffer[0];
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+                cheatBuffer += c;
+                
+                if (cheatBuffer.length() > 20) {
+                    cheatBuffer = cheatBuffer.substr(cheatBuffer.length() - 20);
+                }
+                
+                CheckCheats();
+            }
+        }
+    }
+    
+    return CallNextHookEx(keyboardHook, nCode, wParam, lParam);
+}
+
+// WndProc hook
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (imguiInitialized && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam))
+        return TRUE;
+    if (msg == WM_KEYDOWN && wParam == VK_INSERT) {
+        showMenu = !showMenu;
+        return 0;
+    }
+    return CallWindowProc(oWndProc, hwnd, msg, wParam, lParam);
+}
+
+// Init thread
+DWORD WINAPI InitThread(LPVOID param) {
+    LogMessage("Init thread started");
+    
+    // Wait for game
+    Sleep(5000);
+
+    // Load spray tags from data
+    collectibles.clear();
+    char nameBuf[64];
+    for (int i = 0; i < 100; i++) {
+        sprintf(nameBuf, "Spray Tag #%d", i+1);
+        collectibles.push_back({CollectiblesData::SPRAY_TAGS[i][0], CollectiblesData::SPRAY_TAGS[i][1], CollectiblesData::SPRAY_TAGS[i][2], nameBuf, 1});
+    }
+    // Scan pickup pool for horseshoes, oysters, snapshots
+    const uintptr_t PICKUP_POOL = 0x9788C0;
+    const int MAX_PICKUPS = 620;
+    int hsCount = 0, oyCount = 0, snCount = 0;
+    for (int i = 0; i < MAX_PICKUPS; i++) {
+        char* p = (char*)(PICKUP_POOL + i * 0x20);
+        unsigned char pType = *(unsigned char*)(p + 0x1C);
+        if (pType == 6 || pType == 20) {
+            short px = *(short*)(p + 0x10);
+            short py = *(short*)(p + 0x12);
+            short pz = *(short*)(p + 0x14);
+            float fx = px / 8.0f;
+            float fy = py / 8.0f;
+            float fz = pz / 8.0f;
+            int pTypeEsp = (pType == 20) ? 3 : (fz < 0.0f ? 2 : 0);
+            if (pTypeEsp == 0) { sprintf(nameBuf, "Horseshoe (scan #%d)", ++hsCount); }
+            else if (pTypeEsp == 2) { sprintf(nameBuf, "Oyster (scan #%d)", ++oyCount); }
+            else { sprintf(nameBuf, "Snapshot (scan #%d)", ++snCount); }
+            collectibles.push_back({fx, fy, fz, nameBuf, pTypeEsp});
+        }
+    }
+    const char* titles[] = {"GTA: San Andreas", "Grand Theft Auto: San Andreas", "GTA San Andreas", NULL};
+    for (int i = 0; titles[i]; i++) {
+        g_hWnd = FindWindowA(NULL, titles[i]);
+        if (g_hWnd) break;
+    }
+    if (!g_hWnd) g_hWnd = GetForegroundWindow();
+    if (g_hWnd) {
+        oWndProc = (WNDPROC)SetWindowLongPtrA(g_hWnd, GWLP_WNDPROC, (LONG_PTR)WndProc);
+        LogMessage("WndProc hooked");
+    }
+    
+    // Initialize Kiero
+    LogMessage("Initializing Kiero...");
+    auto kieroStatus = kiero::init(kiero::RenderType::D3D9);
+    if (kieroStatus == kiero::Status::Success) {
+        LogMessage("Kiero initialized successfully");
+        
+        // Hook EndScene (index 42 for D3D9)
+        if (kiero::getMethodsTable()) {
+            void* endSceneAddr = (void*)kiero::getMethodsTable()[42];
+            oEndSceneHook = safetyhook::create_inline(endSceneAddr, (void*)hkEndScene);
+            oEndScene = (EndScene)oEndSceneHook.original<void*>();
+            LogMessage("EndScene hooked via SafetyHook");
+        }
+        LogMessage("EndScene hooked");
+        
+        // Install keyboard hook
+        keyboardHook = SetWindowsHookExA(WH_KEYBOARD_LL, KeyboardProc, GetModuleHandle(NULL), 0);
+        
+        if (keyboardHook) {
+            LogMessage("Keyboard hook installed");
+            
+        } else {
+            LogMessage("Failed to install keyboard hook");
+        }
+    } else {
+        LogMessage("Failed to initialize Kiero!");
+    }
+    
+    // Message pump
+    MSG msg;
+    while (GetMessage(&msg, NULL, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+    
+    return 0;
+}
+
+// DLL Entry
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(hModule);
+        
+        LogMessage("=== Collectibles ESP with Kiero ===");
+        LogMessage("DLL_PROCESS_ATTACH");
+            
+        CreateThread(NULL, 0, InitThread, NULL, 0, NULL);
+        
+        LogMessage("Init thread created");
+    }
+    else if (reason == DLL_PROCESS_DETACH) {
+        if (keyboardHook) {
+            UnhookWindowsHookEx(keyboardHook);
+        }
+        
+        if (g_pFont) g_pFont->Release();
+        if (g_pLine) g_pLine->Release();
+        
+        kiero::shutdown();
+        
+        LogMessage("Cleanup complete");
+    }
+    
+    return TRUE;
+}
+
+// Check if collectible is collected
+bool IsCollectibleCollected(int type, int index) {
+    switch (type) {
+        case 0: // Horseshoe
+            return (*(BYTE*)HORSESHOE_FLAGS_ADDR & (1 << (index % 8))) != 0;
+        case 1: // Spray Tag
+            return (*(BYTE*)(SPRAY_TAG_FLAGS_ADDR + index / 8) & (1 << (index % 8))) != 0;
+        case 2: // Oyster
+            return (*(BYTE*)OYSTER_FLAGS_ADDR & (1 << (index % 8))) != 0;
+        case 3: // Snapshot
+            return (*(BYTE*)SNAPSHOT_FLAGS_ADDR & (1 << (index % 8))) != 0;
+        default: return false;
+    }
+}
+
+// Get collected count
+int GetCollectedCount(int type) {
+    switch (type) {
+        case 0: return *(int*)HORSESHOE_COUNT_ADDR;
+        case 1: return *(int*)SPRAY_TAG_COUNT_ADDR;
+        case 2: return *(int*)OYSTER_COUNT_ADDR;
+        case 3: return *(int*)SNAPSHOT_COUNT_ADDR;
+        default: return 0;
+    }
+}
+
+// Get total count
+int GetTotalCount(int type) {
+    switch (type) {
+        case 0: return 50;
+        case 1: return 100;
+        case 2: return 50;
+        case 3: return 50;
+        default: return 0;
+    }
+}
