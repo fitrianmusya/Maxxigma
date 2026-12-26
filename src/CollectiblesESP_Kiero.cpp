@@ -1,5 +1,6 @@
 // Collectibles ESP with Kiero D3D9 Hook
 #include <windows.h>
+#include <shlobj.h>  // For SHGetFolderPath
 #include <d3d9.h>
 #include <d3dx9.h>
 #include <string>
@@ -12,6 +13,8 @@
 #include "imgui_impl_win32.h"
 #include <setjmp.h>
 #include <signal.h>
+
+#pragma comment(lib, "shell32.lib")  // Link shell32 for SHGetFolderPath
 
 // D3D9 function typedef
 typedef HRESULT(__stdcall* EndScene)(LPDIRECT3DDEVICE9);
@@ -78,15 +81,143 @@ static HHOOK keyboardHook = NULL;
 static float g_savedTimeScale = 1.0f;
 static bool g_menuFrozen = false;
 
-// Log function
-void LogMessage(const char* msg) {
-    FILE* f = fopen("CollectiblesESP_Kiero.log", "a");
-    if (f) {
+// Log file handle (kept open for reliability)
+static FILE* g_LogFile = NULL;
+static CRITICAL_SECTION g_LogCS;
+static bool g_LogInitialized = false;
+static char g_LogFilePath[MAX_PATH] = {0};
+
+// Get full path for log file
+void GetLogFilePath(char* buffer, size_t bufferSize) {
+    // Try multiple locations in order of preference
+    
+    // 1. First try USERPROFILE\Documents (writable, accessible)
+    char* userProfile = getenv("USERPROFILE");
+    if (userProfile) {
+        char documentsPath[MAX_PATH];
+        snprintf(documentsPath, sizeof(documentsPath), "%s\\Documents", userProfile);
+        CreateDirectoryA(documentsPath, NULL);
+        snprintf(buffer, bufferSize, "%s\\CollectiblesESP_Kiero.log", documentsPath);
+        return;
+    }
+    
+    // 3. Try game directory (where the DLL is loaded)
+    HMODULE hModule = NULL;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)&GetLogFilePath, &hModule)) {
+        if (GetModuleFileNameA(hModule, buffer, bufferSize)) {
+            char* lastSlash = strrchr(buffer, '\\');
+            if (lastSlash) {
+                *(lastSlash + 1) = '\0';
+                strcat_s(buffer, bufferSize, "CollectiblesESP_Kiero.log");
+                return;
+            }
+        }
+    }
+    
+    // 4. Fallback to temp directory
+    char tempPath[MAX_PATH];
+    if (GetTempPathA(MAX_PATH, tempPath)) {
+        snprintf(buffer, bufferSize, "%sCollectiblesESP_Kiero.log", tempPath);
+        return;
+    }
+    
+    // 5. Last resort - current directory
+    strcpy_s(buffer, bufferSize, "CollectiblesESP_Kiero.log");
+}
+
+// Initialize logging system
+void InitLogging() {
+    if (g_LogInitialized) return;
+    
+    InitializeCriticalSection(&g_LogCS);
+    
+    // Get log file path
+    GetLogFilePath(g_LogFilePath, sizeof(g_LogFilePath));
+    
+    // Try to open log file in append mode
+    g_LogFile = fopen(g_LogFilePath, "a");
+    
+    if (!g_LogFile) {
+        // If that fails, try creating in temp directory
+        char tempPath[MAX_PATH];
+        GetTempPathA(MAX_PATH, tempPath);
+        snprintf(g_LogFilePath, sizeof(g_LogFilePath), "%sCollectiblesESP_Kiero.log", tempPath);
+        g_LogFile = fopen(g_LogFilePath, "a");
+    }
+    
+    if (g_LogFile) {
+        // Disable buffering for immediate writes
+        setvbuf(g_LogFile, NULL, _IONBF, 0);
+        g_LogInitialized = true;
+        
+        // Write separator for new session
+        fprintf(g_LogFile, "\n========================================\n");
         SYSTEMTIME st;
         GetLocalTime(&st);
-        fprintf(f, "[%02d:%02d:%02d] %s\n", st.wHour, st.wMinute, st.wSecond, msg);
-        fclose(f);
+        fprintf(g_LogFile, "Session started: %04d-%02d-%02d %02d:%02d:%02d\n", 
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        fprintf(g_LogFile, "Log file: %s\n", g_LogFilePath);
+        fprintf(g_LogFile, "========================================\n");
+        fflush(g_LogFile);
     }
+}
+
+// Cleanup logging system
+void CleanupLogging() {
+    if (!g_LogInitialized) return;
+    
+    EnterCriticalSection(&g_LogCS);
+    if (g_LogFile) {
+        fprintf(g_LogFile, "========================================\n");
+        fprintf(g_LogFile, "Session ended\n");
+        fprintf(g_LogFile, "========================================\n\n");
+        fflush(g_LogFile);
+        fclose(g_LogFile);
+        g_LogFile = NULL;
+    }
+    LeaveCriticalSection(&g_LogCS);
+    DeleteCriticalSection(&g_LogCS);
+    g_LogInitialized = false;
+}
+
+// Log function (thread-safe with immediate flush)
+void LogMessage(const char* msg) {
+    if (!g_LogInitialized) {
+        InitLogging();
+    }
+    
+    if (!g_LogFile) {
+        // If logging still fails, try to write to a MessageBox as fallback
+        static int failCount = 0;
+        if (failCount < 3) { // Only show first 3 errors
+            char errorMsg[512];
+            snprintf(errorMsg, sizeof(errorMsg), "Logging failed!\nMessage: %s\nLog file: %s", msg, g_LogFilePath);
+            MessageBoxA(NULL, errorMsg, "Log Error", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+            failCount++;
+        }
+        return;
+    }
+    
+    EnterCriticalSection(&g_LogCS);
+    
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    fprintf(g_LogFile, "[%02d:%02d:%02d.%03d] %s\n", 
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
+    fflush(g_LogFile);  // Force immediate write
+    
+    LeaveCriticalSection(&g_LogCS);
+}
+
+// Log function with format support
+void LogMessageF(const char* format, ...) {
+    char buffer[1024];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    LogMessage(buffer);
 }
 
 // Collectible structure
@@ -404,7 +535,14 @@ void RenderESP() {
 
 // Hooked EndScene
 HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
+    static bool firstCall = true;
+    if (firstCall) {
+        LogMessage("EndScene hook called for the first time!");
+        firstCall = false;
+    }
+    
     if (!g_pd3dDevice) {
+        LogMessage("Initializing D3D9 resources...");
         g_pd3dDevice = pDevice;
 
         D3DXCreateFontA(pDevice, 16, 0, FW_BOLD, 1, FALSE, DEFAULT_CHARSET,
@@ -442,10 +580,11 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
             LogMessage("DIP/DP vtable hooked (wallhack)");
         }
 
-        LogMessage("D3D9 resources initialized");
+        LogMessage("D3D9 resources initialized successfully");
     }
 
     if (!imguiInitialized && g_hWnd) {
+        LogMessage("Initializing ImGui...");
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
@@ -855,11 +994,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 // Init thread
 DWORD WINAPI InitThread(LPVOID param) {
     LogMessage("Init thread started");
+    LogMessage("Waiting 5 seconds for game to load...");
     
     // Wait for game
     Sleep(5000);
+    
+    LogMessage("Game load wait complete, starting initialization");
 
     // Load all collectibles from data tables
+    LogMessage("Loading collectibles data...");
     collectibles.clear();
     char nameBuf[64];
     for (int i = 0; i < 50; i++) {
@@ -878,39 +1021,63 @@ DWORD WINAPI InitThread(LPVOID param) {
         sprintf(nameBuf, "Snapshot #%d", i + 1);
         collectibles.push_back({CollectiblesData::SNAPSHOTS[i][0], CollectiblesData::SNAPSHOTS[i][1], CollectiblesData::SNAPSHOTS[i][2], nameBuf, 3, i});
     }
+    LogMessageF("Loaded %d collectibles (50 HS + 100 Tags + 50 Oysters + 50 Snapshots)", collectibles.size());
+    
+    LogMessage("Finding game window...");
     const char* titles[] = {"GTA: San Andreas", "Grand Theft Auto: San Andreas", "GTA San Andreas", NULL};
     for (int i = 0; titles[i]; i++) {
         g_hWnd = FindWindowA(NULL, titles[i]);
-        if (g_hWnd) break;
+        if (g_hWnd) {
+            LogMessageF("Found window with title: %s", titles[i]);
+            break;
+        }
     }
-    if (!g_hWnd) g_hWnd = GetForegroundWindow();
+    if (!g_hWnd) {
+        g_hWnd = GetForegroundWindow();
+        LogMessage("Using foreground window as fallback");
+    }
+    
     if (g_hWnd) {
         oWndProc = (WNDPROC)SetWindowLongPtrA(g_hWnd, GWLP_WNDPROC, (LONG_PTR)WndProc);
-        LogMessage("WndProc hooked");
+        LogMessage("WndProc hooked successfully");
+    } else {
+        LogMessage("WARNING: Failed to find game window!");
     }
     
     // Initialize Kiero
     LogMessage("Initializing Kiero...");
     auto kieroStatus = kiero::init(kiero::RenderType::D3D9);
+    
     if (kieroStatus == kiero::Status::Success) {
         LogMessage("Kiero initialized successfully");
         
         // Hook EndScene (index 42 for D3D9)
         if (kiero::getMethodsTable()) {
             void* endSceneAddr = (void*)kiero::getMethodsTable()[42];
-            oEndSceneHook = safetyhook::create_inline(endSceneAddr, (void*)hkEndScene);
-            oEndScene = (EndScene)oEndSceneHook.original<void*>();
-            LogMessage("EndScene hooked via SafetyHook");
+            LogMessageF("EndScene address: 0x%p", endSceneAddr);
+            
+            if (endSceneAddr) {
+                oEndSceneHook = safetyhook::create_inline(endSceneAddr, (void*)hkEndScene);
+                oEndScene = (EndScene)oEndSceneHook.original<void*>();
+                LogMessage("EndScene hooked via SafetyHook");
+            } else {
+                LogMessage("ERROR: EndScene address is NULL!");
+            }
+        } else {
+            LogMessage("ERROR: Kiero methods table is NULL!");
         }
-        LogMessage("EndScene hooked");
+        
+        LogMessage("EndScene hook setup complete");
         
         // Install keyboard hook
+        LogMessage("Installing keyboard hook...");
         keyboardHook = SetWindowsHookExA(WH_KEYBOARD_LL, KeyboardProc, GetModuleHandle(NULL), 0);
         
         if (keyboardHook) {
-            LogMessage("Keyboard hook installed");
+            LogMessage("Keyboard hook installed successfully");
         } else {
-            LogMessage("Failed to install keyboard hook");
+            DWORD error = GetLastError();
+            LogMessageF("Failed to install keyboard hook! Error code: %d", error);
         }
 
         // Hook SetCursorPos and ClipCursor to keep mouse free for the overlay
@@ -937,7 +1104,12 @@ DWORD WINAPI InitThread(LPVOID param) {
         if (oProcessLineOfSight) LogMessage("ProcessLineOfSight hooked");
         else LogMessage("ProcessLineOfSight hook FAILED");
     } else {
-        LogMessage("Failed to initialize Kiero!");
+        LogMessageF("CRITICAL ERROR: Failed to initialize Kiero! Status code: %d", (int)kieroStatus);
+        LogMessage("Possible causes:");
+        LogMessage("  - DirectX 9 not available");
+        LogMessage("  - Game not using D3D9");
+        LogMessage("  - Another hook already present");
+        LogMessage("  - Incompatible game version");
     }
     
     // Message pump
@@ -950,29 +1122,116 @@ DWORD WINAPI InitThread(LPVOID param) {
     return 0;
 }
 
+// Global flag untuk track initialization
+static volatile bool g_DllMainCalled = false;
+static volatile bool g_InitThreadStarted = false;
+
+// Signal handler untuk catch crashes
+void SignalHandler(int signal) {
+    char msg[256];
+    snprintf(msg, sizeof(msg), 
+             "CRASH DETECTED!\n\nSignal: %d\n\nDllMain called: %s\nInit thread started: %s",
+             signal,
+             g_DllMainCalled ? "YES" : "NO",
+             g_InitThreadStarted ? "YES" : "NO");
+    MessageBoxA(NULL, msg, "ESP Crash Handler", MB_OK | MB_ICONERROR | MB_TOPMOST);
+    
+    // Try to cleanup logging
+    if (g_LogFile) {
+        fprintf(g_LogFile, "\n!!! CRASH DETECTED - Signal %d !!!\n", signal);
+        fflush(g_LogFile);
+        fclose(g_LogFile);
+    }
+}
+
 // DLL Entry
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
+        // Set signal handlers
+        signal(SIGSEGV, SignalHandler);
+        signal(SIGABRT, SignalHandler);
+        signal(SIGILL, SignalHandler);
+        signal(SIGFPE, SignalHandler);
+        
+        g_DllMainCalled = true;
+        
+        // Show MessageBox IMMEDIATELY to confirm DLL is loaded
+        MessageBoxA(NULL, 
+                   "DLL Loaded!\n\nCollectiblesESP_Kiero.asi has been injected into the game process.\n\nClick OK to continue initialization...",
+                   "ESP Debug - DLL_PROCESS_ATTACH",
+                   MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
+        
         DisableThreadLibraryCalls(hModule);
+        
+        // Initialize logging
+        InitLogging();
+        
+        if (g_LogInitialized) {
+            char msg[512];
+            snprintf(msg, sizeof(msg), 
+                     "Logging initialized!\n\nLog file location:\n%s\n\nIf you can see this message, the DLL is working.",
+                     g_LogFilePath);
+            MessageBoxA(NULL, msg, "ESP Debug - Logging", MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+        } else {
+            char msg[512];
+            snprintf(msg, sizeof(msg), 
+                     "WARNING: Logging failed!\n\nAttempted path:\n%s\n\nError: %d\n\nThe mod will still work but won't create logs.",
+                     g_LogFilePath, errno);
+            MessageBoxA(NULL, msg, "ESP Debug - Logging Failed", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        }
         
         LogMessage("=== Collectibles ESP with Kiero ===");
         LogMessage("DLL_PROCESS_ATTACH");
+        LogMessageF("Module handle: 0x%p", hModule);
             
-        CreateThread(NULL, 0, InitThread, NULL, 0, NULL);
-        
-        LogMessage("Init thread created");
+        // Create init thread
+        g_InitThreadStarted = true;
+        HANDLE hThread = CreateThread(NULL, 0, InitThread, NULL, 0, NULL);
+        if (hThread) {
+            LogMessage("Init thread created successfully");
+            CloseHandle(hThread);
+        } else {
+            DWORD error = GetLastError();
+            LogMessageF("CRITICAL: Failed to create init thread! Error: %d", error);
+            
+            char msg[256];
+            snprintf(msg, sizeof(msg), 
+                     "Failed to create init thread!\n\nError code: %d",
+                     error);
+            MessageBoxA(NULL, msg, "ESP Error", MB_OK | MB_ICONERROR | MB_TOPMOST);
+        }
     }
     else if (reason == DLL_PROCESS_DETACH) {
+        LogMessage("DLL_PROCESS_DETACH - Starting cleanup");
+        
         if (keyboardHook) {
             UnhookWindowsHookEx(keyboardHook);
+            LogMessage("Keyboard hook removed");
         }
         
-        if (g_pFont) g_pFont->Release();
-        if (g_pLine) g_pLine->Release();
+        if (g_pFont) {
+            g_pFont->Release();
+            g_pFont = NULL;
+        }
+        if (g_pLine) {
+            g_pLine->Release();
+            g_pLine = NULL;
+        }
+        if (g_pBlurTex) {
+            g_pBlurTex->Release();
+            g_pBlurTex = NULL;
+        }
+        if (g_pSprite) {
+            g_pSprite->Release();
+            g_pSprite = NULL;
+        }
+        
+        LogMessage("D3D resources released");
         
         kiero::shutdown();
+        LogMessage("Kiero shutdown complete");
         
-        LogMessage("Cleanup complete");
+        CleanupLogging();
     }
     
     return TRUE;
