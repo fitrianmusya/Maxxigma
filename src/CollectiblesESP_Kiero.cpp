@@ -16,12 +16,15 @@ typedef HRESULT(__stdcall* EndScene)(LPDIRECT3DDEVICE9);
 static EndScene oEndScene = NULL;
 static safetyhook::InlineHook oEndSceneHook;
 bool IsCollectibleCollected(int type, int index);
+int GetCollectedCount(int type);
 
 // D3D9 objects
 static LPDIRECT3DDEVICE9 g_pd3dDevice = NULL;
 static ID3DXFont* g_pFont = NULL;
 static ID3DXLine* g_pLine = NULL;
 static bool showMenu = true;
+static float g_screenWidth = 640.0f;
+static float g_screenHeight = 480.0f;
 static HWND g_hWnd = NULL;
 static WNDPROC oWndProc = NULL;
 static bool imguiInitialized = false;
@@ -47,11 +50,11 @@ void LogMessage(const char* msg) {
 }
 
 // Collectible structure
-// Collectible structure
 struct Collectible {
     float x, y, z;
-    const char* name;
+    std::string name;
     int type; // 0=horseshoe, 1=spray, 2=oyster, 3=snapshot
+    int index; // per-type index (0-based) for collected-flag lookup
 };
 
 // Sample collectibles (first 10 of each type for testing)
@@ -148,27 +151,25 @@ void RenderESP() {
         sprayTagsEnabled ? "Y" : "N",
         oystersEnabled ? "Y" : "N",
         snapshotsEnabled ? "Y" : "N",
-        *(int*)0xA9AD74,
-        *(int*)0xB791E4,
-        *(int*)0xB791EC,
-        *(int*)0xB790B8);
+        GetCollectedCount(1),
+        GetCollectedCount(0),
+        GetCollectedCount(2),
+        GetCollectedCount(3));
     DrawText(statusText, 10, 10, D3DCOLOR_ARGB(255, 0, 255, 0));
     
     // Draw collectibles
     int drawnCount = 0;
-    int idx = 0;
     for (const auto& col : collectibles) {
-        int colIndex = idx++;
         // Check if this type is enabled
         bool shouldDraw = false;
         if (col.type == 0 && horseshoesEnabled) shouldDraw = true;
         if (col.type == 1 && sprayTagsEnabled) shouldDraw = true;
         if (col.type == 2 && oystersEnabled) shouldDraw = true;
         if (col.type == 3 && snapshotsEnabled) shouldDraw = true;
-        
+
         if (!shouldDraw) continue;
         // Skip if already collected
-        if (IsCollectibleCollected(col.type, colIndex)) continue;
+        if (IsCollectibleCollected(col.type, col.index)) continue;
         
         // Calculate distance
         float dist = Distance3D(playerX, playerY, playerZ, col.x, col.y, col.z);
@@ -190,11 +191,11 @@ void RenderESP() {
             }
             
             // Draw line from center to collectible
-            DrawLine(320.0f, 240.0f, screenX, screenY, color);
+            DrawLine(g_screenWidth / 2.0f, g_screenHeight / 2.0f, screenX, screenY, color);
             
             // Draw text
             char text[128];
-            sprintf(text, "%s\n%.1fm", col.name, dist);
+            sprintf(text, "%s\n%.1fm", col.name.c_str(), dist);
             DrawText(text, (int)screenX, (int)screenY, color);
             
             drawnCount++;
@@ -240,6 +241,14 @@ HRESULT __stdcall hkEndScene(LPDIRECT3DDEVICE9 pDevice) {
         ImGui_ImplDX9_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
+    }
+
+    if (g_pd3dDevice) {
+        D3DVIEWPORT9 vp;
+        if (SUCCEEDED(g_pd3dDevice->GetViewport(&vp)) && vp.Width > 0 && vp.Height > 0) {
+            g_screenWidth = (float)vp.Width;
+            g_screenHeight = (float)vp.Height;
+        }
     }
 
     if (g_pFont && g_pLine) {
@@ -405,33 +414,24 @@ DWORD WINAPI InitThread(LPVOID param) {
     // Wait for game
     Sleep(5000);
 
-    // Load spray tags from data
+    // Load all collectibles from data tables
     collectibles.clear();
     char nameBuf[64];
-    for (int i = 0; i < 100; i++) {
-        sprintf(nameBuf, "Spray Tag #%d", i+1);
-        collectibles.push_back({CollectiblesData::SPRAY_TAGS[i][0], CollectiblesData::SPRAY_TAGS[i][1], CollectiblesData::SPRAY_TAGS[i][2], nameBuf, 1});
+    for (int i = 0; i < 50; i++) {
+        sprintf(nameBuf, "Horseshoe #%d", i + 1);
+        collectibles.push_back({CollectiblesData::HORSESHOES[i][0], CollectiblesData::HORSESHOES[i][1], CollectiblesData::HORSESHOES[i][2], nameBuf, 0, i});
     }
-    // Scan pickup pool for horseshoes, oysters, snapshots
-    const uintptr_t PICKUP_POOL = 0x9788C0;
-    const int MAX_PICKUPS = 620;
-    int hsCount = 0, oyCount = 0, snCount = 0;
-    for (int i = 0; i < MAX_PICKUPS; i++) {
-        char* p = (char*)(PICKUP_POOL + i * 0x20);
-        unsigned char pType = *(unsigned char*)(p + 0x1C);
-        if (pType == 6 || pType == 20) {
-            short px = *(short*)(p + 0x10);
-            short py = *(short*)(p + 0x12);
-            short pz = *(short*)(p + 0x14);
-            float fx = px / 8.0f;
-            float fy = py / 8.0f;
-            float fz = pz / 8.0f;
-            int pTypeEsp = (pType == 20) ? 3 : (fz < 0.0f ? 2 : 0);
-            if (pTypeEsp == 0) { sprintf(nameBuf, "Horseshoe (scan #%d)", ++hsCount); }
-            else if (pTypeEsp == 2) { sprintf(nameBuf, "Oyster (scan #%d)", ++oyCount); }
-            else { sprintf(nameBuf, "Snapshot (scan #%d)", ++snCount); }
-            collectibles.push_back({fx, fy, fz, nameBuf, pTypeEsp});
-        }
+    for (int i = 0; i < 100; i++) {
+        sprintf(nameBuf, "Spray Tag #%d", i + 1);
+        collectibles.push_back({CollectiblesData::SPRAY_TAGS[i][0], CollectiblesData::SPRAY_TAGS[i][1], CollectiblesData::SPRAY_TAGS[i][2], nameBuf, 1, i});
+    }
+    for (int i = 0; i < 50; i++) {
+        sprintf(nameBuf, "Oyster #%d", i + 1);
+        collectibles.push_back({CollectiblesData::OYSTERS[i][0], CollectiblesData::OYSTERS[i][1], CollectiblesData::OYSTERS[i][2], nameBuf, 2, i});
+    }
+    for (int i = 0; i < 50; i++) {
+        sprintf(nameBuf, "Snapshot #%d", i + 1);
+        collectibles.push_back({CollectiblesData::SNAPSHOTS[i][0], CollectiblesData::SNAPSHOTS[i][1], CollectiblesData::SNAPSHOTS[i][2], nameBuf, 3, i});
     }
     const char* titles[] = {"GTA: San Andreas", "Grand Theft Auto: San Andreas", "GTA San Andreas", NULL};
     for (int i = 0; titles[i]; i++) {
@@ -514,13 +514,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
 bool IsCollectibleCollected(int type, int index) {
     switch (type) {
         case 0: // Horseshoe
-            return (*(BYTE*)HORSESHOE_FLAGS_ADDR & (1 << (index % 8))) != 0;
+            return (*(BYTE*)(HORSESHOE_FLAGS_ADDR + index / 8) & (1 << (index % 8))) != 0;
         case 1: // Spray Tag
             return (*(BYTE*)(SPRAY_TAG_FLAGS_ADDR + index / 8) & (1 << (index % 8))) != 0;
         case 2: // Oyster
-            return (*(BYTE*)OYSTER_FLAGS_ADDR & (1 << (index % 8))) != 0;
+            return (*(BYTE*)(OYSTER_FLAGS_ADDR + index / 8) & (1 << (index % 8))) != 0;
         case 3: // Snapshot
-            return (*(BYTE*)SNAPSHOT_FLAGS_ADDR & (1 << (index % 8))) != 0;
+            return (*(BYTE*)(SNAPSHOT_FLAGS_ADDR + index / 8) & (1 << (index % 8))) != 0;
         default: return false;
     }
 }
